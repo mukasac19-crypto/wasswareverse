@@ -1,0 +1,18 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local secrets and account files. Copy settings.example.json to settings.json.
+settings.json
+settings.*.json
+!settings.example.json
+
+# Recorded prices and live trade logs stay on this computer.
+data/
+trades.csv
+
+# Virtual environments
+.venv/
+venv/
+env/

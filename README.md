@@ -16,6 +16,7 @@ of the jump, on the idea that PocketOption's price follows a moment later.
    count; wild market, only big jumps count; above the last row, no trading.
 3. **Order rules.** Balance below `takeProfit`, pair enabled, payout at least
    `minPayOut`, one shared `pause` between orders, and a cap of `maxOrders`.
+   Optional safety stops (`stopLoss`, `dailyLossCap`, `maxStake`) default to off.
 4. **Lot.** `"1%"` of balance rounded to whole units, never below 1 or `minLot`.
 
 ## Differences from the original
@@ -58,8 +59,8 @@ not that the strategy makes money.
 2. Set `tymeToImpulse` to 50 in `settings.example.json`. Why are there fewer signals?
 3. Replace the table for one pair with a single row, `["0-0=10"]`. What changes
    at start-up?
-4. Add a `stopLoss` setting that stops the bot when the balance falls to it.
-   Write the test first.
+4. `stopLoss` is now a real setting. Read `tests/test_filters.py` and change the
+   number to watch the test fail.
 
 ## Research: recorder and replay
 
@@ -69,24 +70,59 @@ edge. These two tools test new ideas against that handicap without trading.
     python record.py --hours 72          # saves MT5 ticks + PocketOption prices to data/
     python replay.py --strategy baseline --delay 0.016   # should look like demo (~70%)
     python replay.py --strategy baseline --delay 0.45    # should look like real (~50%)
+    python replay.py --strategy baseline --sweep-delays  # 0.016, 0.45, 0.75 and 1.0 s
     python replay.py --strategy fade  --grid --train DAY1 DAY2 --test DAY3
     python replay.py --strategy cross --grid --train DAY1 DAY2 --test DAY3
+    python replay.py --walk-forward --train-span 2 --test-span 1
+    python summary.py                    # trades.csv and recordings
 
 * `fade` (idea A): after an unusually large jump, bet it partly reverses.
 * `cross` (idea B): build e.g. EURCAD from EURUSD and USDCAD on MT5, and trade
   when PocketOption's EURCAD has not caught up yet.
-* Every simulated trade enters at PocketOption's price 0.45 s after the signal
-  and pays 0.75 per $1 win (break-even 57.1%).
-* Only the `--test` result counts. The bar: 300+ trades with the 95% low end of
-  the win rate above break-even.
+* Replay uses `payout.csv.gz` when it was recorded; otherwise `--payout`.
+* Only the `--test` or walk-forward result counts. The bar: 300+ trades with
+  the 95% low end of the win rate above break-even.
+
+`record.py` can also save extra MT5 terminals (`Feeds.mt5`, files named
+`mt5_NAME.csv.gz`) and, if `IQOption.ssid` is set, IQ Option 1-second candles
+(`iq.csv.gz`). Replay `--feed mt5_NAME` or `--feed iq` to choose the signal feed.
+
+## How to test a strategy safely
+
+1. Record prices only: `python record.py --hours 72`. No orders.
+2. Replay with the real-account hold: `python replay.py --delay 0.45 --sweep-delays`.
+3. Keep a held-out day or walk-forward window that was not used to tune.
+4. Require 300+ out-of-sample trades whose Wilson 95% lower bound is above
+   break-even at the recorded payout.
+5. Only then try a $1 live test on demo, still with the safety stops on.
+
+The built-in simulation invents a lag, so it cannot pass this bar.
+
+## Optional switches (all off by default)
+
+In `settings.example.json`:
+
+* `Feeds.volatility`: `mt5` (default) or `iqoption` (needs `IQOption.ssid`)
+* `Feeds.signal`: which recorded/live feed drives impulses (`mt5` by default)
+* `Limits.minImpulse`, `minGap`, `maxQuoteAgeMs`
+* `Feeds.pairAllow`, `Feeds.tradingHours` (UTC, e.g. `"8-16"`)
+* `Limits.usdConfirm`: trade EURUSD/USDCHF only when both agree on the USD move
+* `Limits.maxCorrelated`: cap combined stake of open same-direction USD bets
+* `MoneyManagment.stopLoss`, `dailyLossCap`, `maxStake`
+
+Leave them at 0 / empty / false to keep the original behaviour.
 
 ## Running against real services
+
+Live trading and recording need **Windows**, a logged-in MetaTrader 5 terminal,
+and `pip install -r requirements.txt`. The MetaTrader5 package is Windows-only.
+Simulation and tests run on any OS.
 
     pip install -r requirements.txt
 
 Copy `settings.example.json` to `settings.json` and fill in **your own** `uid`,
 session value and MT5 details. Never share that file: the session value gives
-full control of the account.
+full control of the account. `settings.json` is gitignored.
 
     python run.py                   # connects, logs signals, sends no orders
     python run.py --live            # places orders on the demo account

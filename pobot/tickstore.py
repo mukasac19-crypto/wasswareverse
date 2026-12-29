@@ -2,12 +2,14 @@
 
 Layout (one folder per UTC day):
 
-    data/2026-11-20/mt5.csv.gz      receive_time,symbol,bid,ask
-    data/2026-11-20/po.csv.gz       receive_time,symbol,price,server_time
-    data/2026-11-20/payout.csv.gz   receive_time,symbol,payout_percent
+    data/2026-11-20/mt5.csv.gz         receive_time,symbol,bid,ask[,point]
+    data/2026-11-20/mt5_NAME.csv.gz    extra MT5 terminal / broker, same columns
+    data/2026-11-20/iq.csv.gz          receive_time,symbol,open,high,low,close,candle_time
+    data/2026-11-20/po.csv.gz          receive_time,symbol,price,server_time
+    data/2026-11-20/payout.csv.gz      receive_time,symbol,payout_percent
 
-receive_time is this computer's clock (time.time()), so both feeds are on the
-same clock and can be compared directly.
+receive_time is this computer's clock (time.time()), so every feed is on the
+same clock and can be compared directly. Old 4-column mt5 files still load.
 """
 from __future__ import annotations
 
@@ -49,6 +51,8 @@ class TickWriter:
 
 
 def _read_lines(path: Path):
+    if not path.exists():
+        return
     try:
         with gzip.open(path, "rt", encoding="utf-8") as f:
             for line in f:
@@ -57,20 +61,44 @@ def _read_lines(path: Path):
         return
 
 
-def load_day(root: str | Path, day: str):
-    """Returns (mt5, po): {symbol: (times, bids, asks)} and {symbol: (times, prices)}."""
-    folder = Path(root) / day
-    mt5: dict[str, tuple[array, array, array]] = {}
-    for line in _read_lines(folder / "mt5.csv.gz"):
+def load_ticks(path: Path) -> dict[str, tuple[array, array, array]]:
+    ticks: dict[str, tuple[array, array, array]] = {}
+    for line in _read_lines(path):
         parts = line.rstrip("\n").split(",")
-        if len(parts) != 4:
+        if len(parts) < 4:
             continue
         try:
             t, bid, ask = float(parts[0]), float(parts[2]), float(parts[3])
         except ValueError:
             continue
-        cols = mt5.setdefault(parts[1], (array("d"), array("d"), array("d")))
+        cols = ticks.setdefault(parts[1], (array("d"), array("d"), array("d")))
         cols[0].append(t), cols[1].append(bid), cols[2].append(ask)
+    return ticks
+
+
+def load_day(root: str | Path, day: str, feed: str = "mt5"):
+    """Returns (ref, po): {symbol: (times, bids, asks)} and {symbol: (times, prices)}.
+
+    `feed` is "mt5" for the primary terminal, or "mt5_NAME" / "iq" for extras.
+    IQ Option rows are stored as bid=low, ask=high so the rest of the tools can
+    treat them like ticks.
+    """
+    folder = Path(root) / day
+    if feed == "iq":
+        ref: dict[str, tuple[array, array, array]] = {}
+        for line in _read_lines(folder / "iq.csv.gz"):
+            parts = line.rstrip("\n").split(",")
+            if len(parts) < 6:
+                continue
+            try:
+                t, high, low = float(parts[0]), float(parts[3]), float(parts[4])
+            except ValueError:
+                continue
+            cols = ref.setdefault(parts[1], (array("d"), array("d"), array("d")))
+            cols[0].append(t), cols[1].append(low), cols[2].append(high)
+    else:
+        name = "mt5" if feed == "mt5" else feed
+        ref = load_ticks(folder / f"{name}.csv.gz")
 
     po: dict[str, tuple[array, array]] = {}
     for line in _read_lines(folder / "po.csv.gz"):
@@ -83,7 +111,34 @@ def load_day(root: str | Path, day: str):
             continue
         cols = po.setdefault(parts[1], (array("d"), array("d")))
         cols[0].append(t), cols[1].append(price)
-    return mt5, po
+    return ref, po
+
+
+def load_payouts(root: str | Path, day: str) -> dict[str, tuple[array, array]]:
+    """{symbol: (times, payout_percent)} from payout.csv.gz, or {} if missing."""
+    out: dict[str, tuple[array, array]] = {}
+    for line in _read_lines(Path(root) / day / "payout.csv.gz"):
+        parts = line.rstrip("\n").split(",")
+        if len(parts) < 3:
+            continue
+        try:
+            t, payout = float(parts[0]), float(parts[2])
+        except ValueError:
+            continue
+        cols = out.setdefault(parts[1], (array("d"), array("d")))
+        cols[0].append(t), cols[1].append(payout)
+    return out
+
+
+def list_feeds(root: str | Path, day: str) -> list[str]:
+    folder = Path(root) / day
+    names = []
+    if (folder / "mt5.csv.gz").exists():
+        names.append("mt5")
+    names.extend(sorted(p.name[:-7] for p in folder.glob("mt5_*.csv.gz")))
+    if (folder / "iq.csv.gz").exists():
+        names.append("iq")
+    return names
 
 
 def list_days(root: str | Path) -> list[str]:

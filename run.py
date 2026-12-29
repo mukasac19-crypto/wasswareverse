@@ -5,6 +5,8 @@
   python run.py --live                place orders on the DEMO account
   python run.py --live --real         place orders on the REAL account
                                       (also needs "account": 0 in settings.json)
+
+Live runs need Windows and a logged-in MetaTrader 5 terminal.
 """
 from __future__ import annotations
 
@@ -12,6 +14,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
 from pobot import config
 from pobot.bot import Bot
@@ -49,10 +52,24 @@ def main() -> int:
             print(line)
         return 0
 
-    from pobot.feeds import MT5Feed
+    settings = Path(args.settings)
+    if not settings.exists():
+        print(f"{settings} is missing. Copy settings.example.json to settings.json "
+              "and fill in your own account details.")
+        return 2
+
+    from pobot.feeds import MT5Feed, import_mt5, platform_note
+    from pobot.iq_client import IQClient
     from pobot.po_client import POClient
 
-    cfg = config.load(args.settings)
+    note = platform_note()
+    if note:
+        print(note)
+    try:
+        cfg = config.load(settings)
+    except (OSError, ValueError) as exc:
+        print(f"Could not read {settings}: {exc}")
+        return 2
     if not cfg.is_demo and not args.real:
         print('settings.json selects the REAL account ("account": 0). Add --real to confirm.')
         return 2
@@ -62,10 +79,32 @@ def main() -> int:
     if not cfg.session or not cfg.uid:
         print("Fill in uid and the session value for your own account in settings.json.")
         return 2
+    if cfg.volatility_source == "iqoption" and not cfg.iq_ready():
+        print('volatility is "iqoption" but IQOption.ssid is empty. '
+              "Add the ssid, or set Feeds.volatility back to mt5.")
+        return 2
+
+    try:
+        import_mt5()
+    except SystemExit as exc:
+        print(exc)
+        return 2
+
+    spec = next((s for s in cfg.mt5_feeds if s.name == cfg.signal_feed), None)
+    if spec is None and cfg.signal_feed not in ("mt5", ""):
+        print(f"signal feed {cfg.signal_feed!r} is not configured. Use mt5 or a Feeds.mt5 name.")
+        return 2
 
     mode = ("LIVE" if args.live else "dry run") + (" on DEMO" if cfg.is_demo else " on REAL MONEY")
-    logging.getLogger("bot").info("starting: %s, %d symbols", mode, len(cfg.symbols))
-    bot = Bot(cfg, MT5Feed(cfg), POClient(cfg, args.log_frames), live=args.live)
+    logging.getLogger("bot").info("starting: %s, %d symbols, signal feed %s, volatility %s",
+                                  mode, len(cfg.symbols), cfg.signal_feed, cfg.volatility_source)
+    feed = MT5Feed(cfg, spec)
+    bot = Bot(cfg, feed, POClient(cfg, args.log_frames), live=args.live)
+    if cfg.volatility_source == "iqoption":
+        iq = IQClient(cfg)
+        iq.on_candle = lambda symbol, t, open_, high, low, close: bot.strategy.on_vol_candle(
+            symbol, high, low, t)
+        bot.vol_feed = iq
     try:
         asyncio.run(bot.run(args.seconds))
     except KeyboardInterrupt:
