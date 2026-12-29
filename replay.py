@@ -2,8 +2,9 @@
 
 Every simulated trade is entered at PocketOption's own price `--delay` seconds
 after the signal (0.45 s = the measured real-account hold) and settled at
-PocketOption's price `expiry` seconds after entry. Payout per $1 win is
-`--payout` (real account: about 0.72-0.80).
+PocketOption's price `expiry` seconds after entry. Payout per $1 win comes from
+recorded payout.csv.gz when that file exists, otherwise `--payout`
+(real account: about 0.72-0.80).
 
 Strategies
   baseline  the current bot: follow a fast MT5 jump. Use it to check the
@@ -19,8 +20,10 @@ Strategies
 
 Examples
   python replay.py --strategy baseline --delay 0.016
+  python replay.py --strategy baseline --sweep-delays
   python replay.py --strategy fade --grid
   python replay.py --strategy cross --grid --train 2026-11-20 2026-11-21 --test 2026-11-22
+  python replay.py --walk-forward --train-span 2 --test-span 1
 
 A grid tries many settings and lists the best. Best-of-many always looks good
 by luck, so judge an idea only on --test days it was not tuned on.
@@ -35,8 +38,9 @@ from bisect import bisect_right
 from dataclasses import dataclass
 
 from pobot import config
-from pobot.strategy import NO_TRADE, Strategy
-from pobot.tickstore import list_days, load_day
+from pobot.filters import skip_reason, usd_move
+from pobot.strategy import NO_TRADE, Strategy, point_of
+from pobot.tickstore import list_days, load_day, load_payouts
 
 CROSSES = {   # cross: (leg a, leg b, how to combine)
     "EURCAD": ("EURUSD", "USDCAD", "mul"), "EURCHF": ("EURUSD", "USDCHF", "mul"),
@@ -51,7 +55,7 @@ COOLDOWN = 1.0           # seconds between signals on the same pair
 
 
 def point(symbol: str) -> float:
-    return 0.001 if "JPY" in symbol else 0.00001
+    return point_of(symbol)
 
 
 @dataclass
@@ -62,6 +66,10 @@ class Candidate:
     strength: float      # impulse/need for fade, gap in points for cross
     move: dict           # cross only: synthetic move over each freshness window
     ref: float           # feed price at the signal, after removing the normal offset
+    gap: float | None = None     # points PocketOption is behind at the signal
+    impulse: int = 0
+    po_age: float | None = None
+    feed_age: float | None = None
 
 
 @dataclass
@@ -71,12 +79,16 @@ class Trade:
     action: str
     result: int          # 1 win, -1 loss, 0 tie
     edge: float | None   # head start at entry, in points (positive = good)
+    payout: float | None = None
 
 
 class Day:
-    def __init__(self, root: str, day: str):
+    def __init__(self, root: str, day: str, feed: str = "mt5"):
         self.name = day
-        self.mt5, self.po = load_day(root, day)
+        self.feed = feed
+        self.mt5, self.po = load_day(root, day, feed)
+        self.payouts = load_payouts(root, day)
+        self.root = root
 
     def po_at(self, symbol: str, t: float, max_age: float = 5.0) -> float | None:
         cols = self.po.get(symbol)
@@ -88,8 +100,38 @@ class Day:
             return None
         return prices[i]
 
+    def po_age(self, symbol: str, t: float) -> float | None:
+        cols = self.po.get(symbol)
+        if not cols:
+            return None
+        i = bisect_right(cols[0], t) - 1
+        if i < 0:
+            return None
+        return t - cols[0][i]
 
-def settle(day: Day, c: Candidate, action: str, delay: float, expiry: float) -> Trade | None:
+    def payout_at(self, symbol: str, t: float, fallback: float) -> float:
+        cols = self.payouts.get(symbol)
+        if not cols:
+            return fallback
+        i = bisect_right(cols[0], t) - 1
+        if i < 0:
+            return fallback
+        value = cols[1][i]
+        return value / 100 if value > 1.5 else value
+
+
+def load_day_iq(day: Day):
+    """IQ Option candles for the same folder, if they were recorded."""
+    from pathlib import Path
+    from pobot.tickstore import load_day
+    root = getattr(day, "root", None)
+    if root is None:
+        return {}, {}
+    return load_day(root, day.name, "iq")
+
+
+def settle(day: Day, c: Candidate, action: str, delay: float, expiry: float,
+           fallback_payout: float = 0.75) -> Trade | None:
     entry_t = c.t + delay
     entry = day.po_at(c.symbol, entry_t)
     exit_ = day.po_at(c.symbol, entry_t + expiry)
@@ -99,21 +141,30 @@ def settle(day: Day, c: Candidate, action: str, delay: float, expiry: float) -> 
     move = (exit_ - entry) * sign
     result = 1 if move > 1e-12 else (-1 if move < -1e-12 else 0)
     edge = (c.ref - entry) * sign / point(c.symbol)
-    return Trade(c.t, c.symbol, action, result, edge)
+    return Trade(c.t, c.symbol, action, result, edge, day.payout_at(c.symbol, entry_t, fallback_payout))
 
 
 # ---- candidate signals -----------------------------------------------------------
 
 def impulse_candidates(day: Day, cfg) -> list[Candidate]:
-    """Run the bot's own impulse logic over each pair's recorded MT5 ticks."""
+    """Run the bot's own impulse logic over each pair's recorded signal-feed ticks."""
     strat = Strategy(cfg)
     out = []
+    iq = {}
+    if getattr(cfg, "volatility_source", "mt5") == "iqoption":
+        iq, _ = load_day_iq(day)
     for symbol in cfg.symbols:
         if symbol not in day.mt5 or symbol not in day.po:
             continue
         times, bids, asks = day.mt5[symbol]
+        iq_i = 0
+        iq_cols = iq.get(symbol)
         offset, n = 0.0, 0
         for t, bid, ask in zip(times, bids, asks):
+            if iq_cols:
+                while iq_i < len(iq_cols[0]) and iq_cols[0][iq_i] <= t:
+                    strat.on_vol_candle(symbol, iq_cols[2][iq_i], iq_cols[1][iq_i], iq_cols[0][iq_i])
+                    iq_i += 1
             sig = strat.on_feed(symbol, bid, ask, t)
             mid = (bid + ask) / 2
             po = day.po_at(symbol, t)
@@ -123,7 +174,13 @@ def impulse_candidates(day: Day, cfg) -> list[Candidate]:
                 n += 1
             if sig is None or n < WARMUP or sig.need >= NO_TRADE:
                 continue
-            out.append(Candidate(t, symbol, sig.action, sig.impulse / sig.need, {}, sig.price - offset))
+            gap = None
+            if po is not None:
+                signed = (sig.price - offset - po) if sig.action == "call" else (po - (sig.price - offset))
+                gap = signed / point(symbol)
+            po_age = day.po_age(symbol, t)
+            out.append(Candidate(t, symbol, sig.action, sig.impulse / sig.need, {},
+                                 sig.price - offset, gap, sig.impulse, po_age, 0.0))
     return out
 
 
@@ -250,11 +307,13 @@ def cross_candidates(day: Day, symbols: list[str], windows: tuple[float, ...], m
 # ---- turning candidates into trades ------------------------------------------------
 
 def run_rules(day: Day, cands: list[Candidate], strategy: str, params: dict, delay: float,
-              one_per_pair: bool) -> list[Trade]:
+              one_per_pair: bool, cfg=None, fallback_payout: float = 0.75) -> list[Trade]:
     expiry = params["expiry"]
     trades = []
     last_on_pair: dict[str, float] = {}
     last_any = float("-inf")
+    last_action: dict[str, tuple[float, str]] = {}
+    open_until: list[tuple[float, str, str, float]] = []   # (close_t, symbol, action, stake)
     for c in sorted(cands, key=lambda c: c.t):
         if strategy == "fade":
             if c.strength < params["k"]:
@@ -284,12 +343,33 @@ def run_rules(day: Day, cands: list[Candidate], strategy: str, params: dict, del
             continue
         if c.t - last_any < COOLDOWN:              # the bot's shared pause
             continue
-        trade = settle(day, c, action, wait, expiry)
+        if cfg is not None:
+            usd_agree = None
+            if cfg.usd_confirm and c.symbol in ("EURUSD", "USDCHF"):
+                other = "USDCHF" if c.symbol == "EURUSD" else "EURUSD"
+                prev = last_action.get(other)
+                usd_agree = bool(prev and c.t - prev[0] <= 2.0
+                                 and usd_move(c.symbol, action) == usd_move(other, prev[1]) != 0)
+            open_until = [row for row in open_until if row[0] > c.t]
+            side = usd_move(c.symbol, action)
+            correlated = sum(row[3] for row in open_until
+                             if side and usd_move(row[1], row[2]) == side)
+            reason = skip_reason(cfg, symbol=c.symbol, impulse=c.impulse or int(c.strength),
+                                 gap=c.gap, po_age_ms=None if c.po_age is None else c.po_age * 1000,
+                                 feed_age_ms=0.0 if c.feed_age is not None else None,
+                                 now=c.t, usd_agree=usd_agree, correlated_stake=correlated,
+                                 amount=1.0)
+            if reason:
+                last_action[c.symbol] = (c.t, action)
+                continue
+        trade = settle(day, c, action, wait, expiry, fallback_payout)
+        last_action[c.symbol] = (c.t, action)
         if trade is None:
             continue
         trades.append(trade)
         last_on_pair[c.symbol] = c.t
         last_any = c.t
+        open_until.append((c.t + wait + expiry, c.symbol, action, 1.0))
     return trades
 
 
@@ -338,11 +418,21 @@ def summary(trades: list[Trade], payout: float) -> dict:
     d = w + l
     lo, hi = wilson(w, d)
     edges = [t.edge for t in trades if t.edge is not None]
-    profit = w * payout - l
+    profit = 0.0
+    pays = []
+    for t in trades:
+        pay = t.payout if t.payout is not None else payout
+        pays.append(pay)
+        if t.result == 1:
+            profit += pay
+        elif t.result == -1:
+            profit -= 1
+    mean_pay = statistics.mean(pays) if pays else payout
     return {"n": len(trades), "w": w, "l": l, "ties": ties,
             "rate": w / d if d else 0.0, "lo": lo, "hi": hi,
             "per100": 100 * profit / len(trades) if trades else 0.0,
-            "edge": statistics.mean(edges) if edges else 0.0}
+            "edge": statistics.mean(edges) if edges else 0.0,
+            "payout": mean_pay}
 
 
 def describe(params: dict) -> str:
@@ -358,7 +448,8 @@ def evaluate(days: list[str], args, cfg, combos: list[dict]) -> dict[int, list[T
     results: dict[int, list[Trade]] = {i: [] for i in range(len(combos))}
     windows = (0.3, 1.0)
     for name in days:
-        day = Day(args.data, name)
+        feed = getattr(args, "feed", None) or getattr(cfg, "signal_feed", "mt5")
+        day = Day(args.data, name, feed=feed)
         if args.strategy == "cross":
             cands = cross_candidates(day, cfg.symbols, windows, min_gap=min(c["gap"] for c in combos))
         elif args.strategy == "streak":
@@ -367,8 +458,11 @@ def evaluate(days: list[str], args, cfg, combos: list[dict]) -> dict[int, list[T
             cands = combo_candidates(day, cfg)
         else:
             cands = impulse_candidates(day, cfg)
+        delay = getattr(args, "delay", 0.45)
+        payout = getattr(args, "payout", 0.75)
         for i, params in enumerate(combos):
-            results[i].extend(run_rules(day, cands, args.strategy, params, args.delay, args.one_per_pair))
+            results[i].extend(run_rules(day, cands, args.strategy, params, delay,
+                                        args.one_per_pair, cfg=cfg, fallback_payout=payout))
         print(f"  read {name}: {len(cands)} raw signals")
     return results
 
@@ -376,7 +470,8 @@ def evaluate(days: list[str], args, cfg, combos: list[dict]) -> dict[int, list[T
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="data")
-    ap.add_argument("--settings", default="settings.json", help="only used for the impulse table")
+    ap.add_argument("--settings", default="settings.json", help="impulse table and optional filters")
+    ap.add_argument("--feed", default="", help="signal feed file: mt5, mt5_NAME, or iq")
     ap.add_argument("--strategy", choices=("baseline", "fade", "cross", "streak", "combo"), default="baseline")
     ap.add_argument("--days", nargs="*", help="days to use (default: all recorded days)")
     ap.add_argument("--train", nargs="*", help="days to tune on (with --grid)")
@@ -393,17 +488,34 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=4, help="streak/combo: candles in a row needed")
     ap.add_argument("--mode", help="streak: ride or fade; combo: agree or against")
     ap.add_argument("--min-trades", type=int, default=50, help="ignore grid settings with fewer trades")
+    ap.add_argument("--sweep-delays", action="store_true",
+                    help="repeat the run at 0.016, 0.45, 0.75 and 1.0 s entry delay")
+    ap.add_argument("--walk-forward", action="store_true",
+                    help="roll train/test windows across recorded days")
+    ap.add_argument("--train-span", type=int, default=2, help="walk-forward: training days per window")
+    ap.add_argument("--test-span", type=int, default=1, help="walk-forward: held-out days per window")
     args = ap.parse_args()
 
-    cfg = config.load(args.settings)
+    cfg = config.load_or_example(args.settings)
+    if args.feed:
+        cfg.signal_feed = args.feed
     available = list_days(args.data)
     if not available:
         raise SystemExit(f"No recordings found in {args.data}/. Run record.py first.")
+    delays = [0.016, 0.45, 0.75, 1.0] if args.sweep_delays else [args.delay]
+    if args.walk_forward:
+        walk_forward(args, cfg, available, delays)
+        return
+    for delay in delays:
+        args.delay = delay
+        run_once(args, cfg, available)
+
+
+def run_once(args, cfg, available) -> None:
     train = args.train or args.days or available
     combos = grid_for(args.strategy, args)
-    breakeven = 1 / (1 + args.payout)
-    print(f"strategy {args.strategy}, entry delay {args.delay * 1000:.0f} ms, payout {args.payout:.2f} "
-          f"(break-even win rate {breakeven:.1%})")
+    print(f"strategy {args.strategy}, entry delay {args.delay * 1000:.0f} ms, "
+          f"fallback payout {args.payout:.2f} (recorded payouts are used when present)")
 
     print(f"\n{'tuning on' if args.test else 'days'}: {', '.join(train)}")
     results = evaluate(train, args, cfg, combos)
@@ -415,15 +527,50 @@ def main() -> None:
     for params, s in rows[:15]:
         print_row(params, s)
 
+    judged = rows[0][1]
     if args.test:
         best = rows[0][0]
         print(f"\njudging the best setting ({describe(best)}) on unseen days: {', '.join(args.test)}")
         held_out = evaluate(args.test, args, cfg, [best])[0]
-        s = summary(held_out, args.payout)
-        print_row(best, s)
-        verdict = ("PASSES: worth a tiny real test" if s["n"] >= 300 and s["lo"] > breakeven
+        judged = summary(held_out, args.payout)
+        print_row(best, judged)
+    pay = judged.get("payout", args.payout)
+    breakeven = 1 / (1 + pay)
+    if args.test or not args.grid:
+        verdict = ("PASSES: worth a tiny real test" if judged["n"] >= 300 and judged["lo"] > breakeven
                    else "not proven: needs a higher win rate or more trades")
         print(f"  verdict: {verdict} (bar: 300+ trades with the 95% low end above {breakeven:.1%})")
+
+
+def walk_forward(args, cfg, available, delays) -> None:
+    span_tr, span_te = args.train_span, args.test_span
+    if len(available) < span_tr + span_te:
+        raise SystemExit("Not enough recorded days for that walk-forward window.")
+    held: list[Trade] = []
+    for start in range(0, len(available) - span_tr - span_te + 1):
+        train = available[start:start + span_tr]
+        test = available[start + span_tr:start + span_tr + span_te]
+        print(f"\nwalk-forward train {', '.join(train)} -> test {', '.join(test)}")
+        args.train, args.test = train, test
+        args.delay = delays[0]
+        combos = grid_for(args.strategy, args)
+        results = evaluate(train, args, cfg, combos)
+        rows = [(combos[i], summary(t, args.payout)) for i, t in results.items()]
+        rows = [r for r in rows if r[1]["n"] >= (args.min_trades if args.grid else 1)]
+        if not rows:
+            print("  skipped: too few training trades")
+            continue
+        rows.sort(key=lambda r: r[1]["per100"], reverse=True)
+        best = rows[0][0]
+        held.extend(evaluate(test, args, cfg, [best])[0])
+    s = summary(held, args.payout)
+    print("\nheld-out walk-forward total:")
+    print_row({"delay": delays[0]}, s)
+    pay = s.get("payout", args.payout)
+    breakeven = 1 / (1 + pay)
+    verdict = ("PASSES: worth a tiny real test" if s["n"] >= 300 and s["lo"] > breakeven
+               else "not proven: needs a higher win rate or more trades")
+    print(f"  verdict: {verdict} (bar: 300+ trades with the 95% low end above {breakeven:.1%})")
 
 
 if __name__ == "__main__":

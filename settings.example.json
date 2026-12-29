@@ -45,15 +45,34 @@
   "MoneyManagment": {
     "lot": "1%",
     "minLot": 1,
-    "takeProfit": 500000
+    "takeProfit": 500000,
+    "stopLoss": 0,
+    "dailyLossCap": 0,
+    "maxStake": 0
   },
   "Limits": {
-    "maxOrders": 3000
+    "maxOrders": 3000,
+    "maxQuoteAgeMs": 0,
+    "minImpulse": 0,
+    "minGap": 0,
+    "usdConfirm": false,
+    "maxCorrelated": 0
+  },
+  "Feeds": {
+    "signal": "mt5",
+    "volatility": "mt5",
+    "pairAllow": [],
+    "tradingHours": [],
+    "mt5": []
   },
   "MT5": {
+    "path": "",
     "server": "",
     "login": 0,
     "pass": "",
     "symbolSuffix": ""
+  },
+  "IQOption": {
+    "ssid": ""
   }
 }

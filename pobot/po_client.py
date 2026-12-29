@@ -56,6 +56,11 @@ def user_agent_for(cfg: Config) -> str:
     return found.group(1) if found else DEFAULT_USER_AGENT
 
 
+def request_key(value) -> str:
+    """Compare request ids as text so 12 and "12" still match."""
+    return "" if value is None else str(value)
+
+
 class POClient:
     def __init__(self, cfg: Config, log_frames: bool = False):
         self.cfg = cfg
@@ -67,10 +72,12 @@ class POClient:
         self.on_price = lambda symbol, price: None      # PocketOption's own quote
         self.on_raw_price = None                        # (symbol, server_time, price), for recording
         self.on_open = lambda data: None                # reply to an accepted order
+        self.on_fail = lambda data: None                # reply to a rejected order
         self.on_close = lambda deal_id, profit: None
+        self.last_price_time: dict[str, float] = {}
         self._ws = None
         self._pending_event: str | None = None
-        self._rng = random.Random()
+        self._next_id = 0
 
     async def run(self) -> None:
         import websockets
@@ -105,7 +112,8 @@ class POClient:
     async def _keepalive(self) -> None:
         while True:
             await asyncio.sleep(60)
-            await self._send('42["ps"]')
+            if self._ws is not None:
+                await self._send('42["ps"]')
 
     async def _send(self, text: str) -> None:
         if self.log_frames:
@@ -117,7 +125,7 @@ class POClient:
 
     async def _on_frame(self, frame) -> None:
         if self.log_frames:
-            log.debug("<< %s", frame[:300])
+            log.debug("<< %s", frame[:300] if '"session"' not in str(frame) else "<hidden>")
         if isinstance(frame, bytes):
             event, self._pending_event = self._pending_event, None
             if event:
@@ -155,11 +163,14 @@ class POClient:
                 await self._emit("subfor", sym)
             self.ready.set()
         elif event == "updateStream":
+            now = time.time()
             for item in data or []:
                 try:
-                    self.on_price(item[0], float(item[2]))
+                    symbol, price = item[0], float(item[2])
+                    self.last_price_time[symbol] = now
+                    self.on_price(symbol, price)
                     if self.on_raw_price:
-                        self.on_raw_price(item[0], float(item[1]), float(item[2]))
+                        self.on_raw_price(symbol, float(item[1]), price)
                 except (IndexError, TypeError, ValueError):
                     continue
         elif event == "successupdateBalance":
@@ -175,20 +186,22 @@ class POClient:
         elif event == "successopenOrder":
             self.on_open(data or {})
         elif event == "failopenOrder":
-            log.error("order not opened: %s", (data or {}).get("error", data))
+            payload = data or {}
+            log.error("order not opened: %s", payload.get("error", payload))
+            self.on_fail(payload)
         elif event == "successcloseOrder":
             for deal in (data or {}).get("deals", []):
                 self.on_close(deal.get("id"), float(deal.get("profit", 0)))
 
-    async def open_order(self, symbol: str, amount: float, action: str, duration: int) -> int:
-        r = self._rng
-        request_id = int(f"1{r.randrange(100):02d}{r.randrange(100):02d}0{r.randrange(10, 99)}")
+    async def open_order(self, symbol: str, amount: float, action: str, duration: int) -> str:
+        self._next_id += 1
+        request_id = str(self._next_id)
         await self._emit("openOrder", {
             "asset": symbol,
             "amount": amount,
             "action": action,
             "isDemo": 1 if self.cfg.is_demo else 0,
-            "requestId": request_id,
+            "requestId": int(request_id),
             "optionType": 100,
             "time": duration,
         })
@@ -207,7 +220,9 @@ class FakeClient:
         self.ready = asyncio.Event()
         self.on_price = lambda symbol, price: None
         self.on_open = lambda data: None
+        self.on_fail = lambda data: None
         self.on_close = lambda deal_id, profit: None
+        self.last_price_time: dict[str, float] = {}
         self._next_id = 0
         self._queue: deque = deque()
         self._price: dict[str, float] = {}
@@ -221,9 +236,11 @@ class FakeClient:
         self.ready.set()
         while True:
             now = time.monotonic()
+            wall = time.time()
             while self._queue and self._queue[0][0] <= now:
                 _, symbol, price = self._queue.popleft()
                 self._price[symbol] = price
+                self.last_price_time[symbol] = wall
                 self.on_price(symbol, price)
             for order in [o for o in self._orders if o[0] <= now]:
                 self._orders.remove(order)
@@ -235,12 +252,12 @@ class FakeClient:
                 self.on_close(deal_id, profit)
             await asyncio.sleep(0.005)
 
-    async def open_order(self, symbol: str, amount: float, action: str, duration: int) -> int:
+    async def open_order(self, symbol: str, amount: float, action: str, duration: int) -> str:
         self._next_id += 1
         deal_id = f"sim-{self._next_id}"
         price = self._price[symbol]
         self._orders.append((time.monotonic() + duration, symbol, amount, action, price, deal_id))
         loop = asyncio.get_running_loop()
-        reply = {"requestId": self._next_id, "id": deal_id, "openPrice": price}
+        reply = {"requestId": str(self._next_id), "id": deal_id, "openPrice": price}
         loop.call_later(0.05, self.on_open, reply)     # pretend the broker took 50 ms
-        return self._next_id
+        return str(self._next_id)
