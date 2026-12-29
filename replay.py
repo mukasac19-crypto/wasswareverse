@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pobot import config
 from pobot.filters import skip_reason, usd_move
 from pobot.strategy import NO_TRADE, Strategy, point_of
-from pobot.tickstore import list_days, load_day, load_payouts
+from pobot.tickstore import list_days, list_feeds, load_day, load_payouts
 
 CROSSES = {   # cross: (leg a, leg b, how to combine)
     "EURCAD": ("EURUSD", "USDCAD", "mul"), "EURCHF": ("EURUSD", "USDCHF", "mul"),
@@ -127,7 +127,7 @@ def load_day_iq(day: Day):
     root = getattr(day, "root", None)
     if root is None:
         return {}, {}
-    return load_day(root, day.name, "iq")
+    return load_day(root, day.name, "iq_candles")
 
 
 def settle(day: Day, c: Candidate, action: str, delay: float, expiry: float,
@@ -471,7 +471,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="data")
     ap.add_argument("--settings", default="settings.json", help="impulse table and optional filters")
-    ap.add_argument("--feed", default="", help="signal feed file: mt5, mt5_NAME, or iq")
+    ap.add_argument("--feed", default="", help="signal feed file: mt5, mt5_NAME, iq, or iq_candles")
+    ap.add_argument("--compare-feeds", action="store_true",
+                    help="replay baseline on every recorded feed and print a side-by-side table")
     ap.add_argument("--strategy", choices=("baseline", "fade", "cross", "streak", "combo"), default="baseline")
     ap.add_argument("--days", nargs="*", help="days to use (default: all recorded days)")
     ap.add_argument("--train", nargs="*", help="days to tune on (with --grid)")
@@ -505,6 +507,9 @@ def main() -> None:
     delays = [0.016, 0.45, 0.75, 1.0] if args.sweep_delays else [args.delay]
     if args.walk_forward:
         walk_forward(args, cfg, available, delays)
+        return
+    if args.compare_feeds:
+        compare_feeds(args, cfg, available, delays)
         return
     for delay in delays:
         args.delay = delay
@@ -540,6 +545,25 @@ def run_once(args, cfg, available) -> None:
         verdict = ("PASSES: worth a tiny real test" if judged["n"] >= 300 and judged["lo"] > breakeven
                    else "not proven: needs a higher win rate or more trades")
         print(f"  verdict: {verdict} (bar: 300+ trades with the 95% low end above {breakeven:.1%})")
+
+
+def compare_feeds(args, cfg, available, delays) -> None:
+    """Score every recorded signal feed with the same delay and payout rules."""
+    feeds = []
+    for day in available:
+        for name in list_feeds(args.data, day):
+            if name not in feeds and name != "iq_candles":
+                feeds.append(name)
+    if not feeds:
+        raise SystemExit("No reference feeds found in the recordings.")
+    print("feed comparison: baseline impulses, recorded payouts when present")
+    for feed in feeds:
+        args.feed = feed
+        cfg.signal_feed = feed
+        for delay in delays:
+            args.delay = delay
+            print(f"\n=== feed {feed}, delay {delay * 1000:.0f} ms ===")
+            run_once(args, cfg, available)
 
 
 def walk_forward(args, cfg, available, delays) -> None:
