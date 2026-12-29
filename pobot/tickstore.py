@@ -6,6 +6,9 @@ Layout (one folder per UTC day):
     data/2026-11-20/mt5_NAME.csv.gz    extra MT5 terminal / broker, same columns
     data/2026-11-20/iq.csv.gz          receive_time,symbol,open,high,low,close,candle_time
     data/2026-11-20/iq_ticks.csv.gz    receive_time,symbol,bid,ask,point
+    data/2026-11-20/exnova_ticks.csv.gz  receive_time,symbol,bid,ask,point
+    data/2026-11-20/exnova.csv.gz      receive_time,symbol,open,high,low,close,candle_time
+    data/2026-11-20/olymp.csv.gz       receive_time,symbol,price,server_time
     data/2026-11-20/po.csv.gz          receive_time,symbol,price,server_time
     data/2026-11-20/payout.csv.gz      receive_time,symbol,payout_percent
 
@@ -93,6 +96,11 @@ def load_day(root: str | Path, day: str, feed: str = "mt5"):
             ref = load_iq_candles(folder)
     elif feed == "iq_candles":
         ref = load_iq_candles(folder)
+    elif feed == "exnova":
+        tick_path = folder / "exnova_ticks.csv.gz"
+        ref = load_ticks(tick_path) if tick_path.exists() else load_named_candles(folder, "exnova")
+    elif feed == "olymp":
+        ref = load_price_feed(folder / "olymp.csv.gz")
     else:
         name = "mt5" if feed == "mt5" else feed
         ref = load_ticks(folder / f"{name}.csv.gz")
@@ -111,9 +119,25 @@ def load_day(root: str | Path, day: str, feed: str = "mt5"):
     return ref, po
 
 
-def load_iq_candles(folder: Path) -> dict[str, tuple[array, array, array]]:
+def load_price_feed(path: Path) -> dict[str, tuple[array, array, array]]:
+    """Load a one-price feed as bid=ask=price, same shape as tick files."""
+    ticks: dict[str, tuple[array, array, array]] = {}
+    for line in _read_lines(path):
+        parts = line.rstrip("\n").split(",")
+        if len(parts) < 3:
+            continue
+        try:
+            t, price = float(parts[0]), float(parts[2])
+        except ValueError:
+            continue
+        cols = ticks.setdefault(parts[1], (array("d"), array("d"), array("d")))
+        cols[0].append(t), cols[1].append(price), cols[2].append(price)
+    return ticks
+
+
+def load_named_candles(folder: Path, name: str) -> dict[str, tuple[array, array, array]]:
     ref: dict[str, tuple[array, array, array]] = {}
-    for line in _read_lines(folder / "iq.csv.gz"):
+    for line in _read_lines(folder / f"{name}.csv.gz"):
         parts = line.rstrip("\n").split(",")
         if len(parts) < 6:
             continue
@@ -124,6 +148,10 @@ def load_iq_candles(folder: Path) -> dict[str, tuple[array, array, array]]:
         cols = ref.setdefault(parts[1], (array("d"), array("d"), array("d")))
         cols[0].append(t), cols[1].append(low), cols[2].append(high)
     return ref
+
+
+def load_iq_candles(folder: Path) -> dict[str, tuple[array, array, array]]:
+    return load_named_candles(folder, "iq")
 
 
 def load_payouts(root: str | Path, day: str) -> dict[str, tuple[array, array]]:
@@ -154,6 +182,10 @@ def list_feeds(root: str | Path, day: str) -> list[str]:
         names.append("iq")
     if (folder / "iq.csv.gz").exists():
         names.append("iq_candles")
+    if (folder / "exnova_ticks.csv.gz").exists() or (folder / "exnova.csv.gz").exists():
+        names.append("exnova")
+    if (folder / "olymp.csv.gz").exists():
+        names.append("olymp")
     return names
 
 

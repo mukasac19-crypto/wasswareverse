@@ -3,6 +3,7 @@
     python peek.py                      # all days in data/, every recorded feed
     python peek.py --data data-real     # the real-account recording
     python peek.py --feed iq            # one feed only
+    python peek.py --compare            # side-by-side table, including replay at 0.45 s
 
 Safe to run while record.py is still writing (it reads up to the last flush).
 
@@ -18,7 +19,9 @@ import math
 import random
 from bisect import bisect_right
 
+from pobot.compare import print_side_by_side
 from pobot.tickstore import list_days, list_feeds, load_day
+from pobot import config
 
 LAGS_MS = list(range(0, 2001, 50))
 WINDOW = 1.0          # seconds of movement compared
@@ -73,7 +76,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="data")
     ap.add_argument("--days", nargs="*")
-    ap.add_argument("--feed", default="", help="one feed: mt5, mt5_NAME, iq, or iq_candles")
+    ap.add_argument("--feed", default="", help="one feed: mt5, mt5_NAME, iq, exnova, or olymp")
+    ap.add_argument("--compare", action="store_true", help="print the side-by-side feed table")
+    ap.add_argument("--settings", default="settings.json")
     args = ap.parse_args()
     days = args.days or list_days(args.data)
     if not days:
@@ -116,6 +121,18 @@ def main() -> None:
                 print(line + f"{best:4d}ms {good[best]:6.2f} {c0:6.2f} {c450:7.2f}  {verdict}")
     print("\nlag = how far PocketOption trails that feed. match = how closely the two agree at that lag "
           "(1.00 = identical moves, under 0.30 = they barely move together).")
+    feeds = []
+    for day in days:
+        for name in list_feeds(args.data, day):
+            if name not in feeds and name != "iq_candles":
+                feeds.append(name)
+    cfg = None
+    try:
+        cfg = config.load_or_example(args.settings)
+    except (OSError, ValueError):
+        cfg = None
+    if args.compare or not args.feed:
+        print_side_by_side(args.data, days, feeds, cfg)
 
 
 if __name__ == "__main__":

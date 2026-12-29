@@ -74,5 +74,11 @@
   },
   "IQOption": {
     "ssid": ""
+  },
+  "Exnova": {
+    "ssid": ""
+  },
+  "OlympTrade": {
+    "accessToken": ""
   }
 }
