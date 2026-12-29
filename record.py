@@ -1,14 +1,17 @@
-"""Record reference feeds and PocketOption prices for later replay. Trades nothing.
+"""Record every reference feed and PocketOption prices for later replay. Trades nothing.
 
     python record.py --hours 24
     python record.py --settings settings.json --data data --hours 72
 
 Use the DEMO settings (settings.json): only prices are needed, and demo prices
-are the same stream. It can run next to a trading bot; it opens its own
-PocketOption connection and reads the configured MetaTrader 5 terminal(s).
+are the same stream. It can run next to a trading bot.
 
-If Feeds.mt5 lists extra terminals, each one is saved as mt5_NAME.csv.gz.
-If IQOption.ssid is set, 1-second IQ Option candles are saved as iq.csv.gz.
+What gets saved, on this computer's clock:
+  mt5.csv.gz / mt5_NAME.csv.gz   MetaTrader 5 ticks, if a terminal is available
+  iq_ticks.csv.gz                IQ Option live bid/ask, if IQOption.ssid is set
+  iq.csv.gz                      IQ Option 1-second candles, if IQOption.ssid is set
+  po.csv.gz                      PocketOption quotes
+  payout.csv.gz                  PocketOption payouts
 
 Files go to data/<UTC date>/ ; roughly 50-150 MB per busy day, compressed.
 This script never places orders.
@@ -23,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 from pobot import config
-from pobot.feeds import MT5Feed, import_mt5
+from pobot.feeds import MT5Feed
 from pobot.iq_client import IQClient
 from pobot.po_client import POClient
 from pobot.tickstore import TickWriter
@@ -32,6 +35,14 @@ from pobot.tickstore import TickWriter
 EXTRA_MAJORS = ["EURUSD", "GBPUSD", "AUDUSD", "USDCAD", "USDCHF", "USDJPY"]
 
 log = logging.getLogger("record")
+
+
+def _mt5_available() -> bool:
+    try:
+        import MetaTrader5  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
 def _open_feeds(cfg, symbols: list[str]) -> list[MT5Feed]:
@@ -49,15 +60,26 @@ async def record(args) -> None:
         raise SystemExit(
             f"{cfg_path} is missing. Copy settings.example.json to settings.json first.")
     cfg = config.load(cfg_path)
-    import_mt5()     # fail early with a friendly message on machines without MT5
+    if not cfg.session or not cfg.uid:
+        raise SystemExit("Fill in uid and the session value for your own account in settings.json.")
+
     feed_symbols = cfg.symbols + [s for s in EXTRA_MAJORS if s not in cfg.symbols]
-    feeds = _open_feeds(cfg, feed_symbols)
+    feeds: list[MT5Feed] = []
+    if _mt5_available():
+        feeds = _open_feeds(cfg, feed_symbols)
+    elif cfg.iq_ready():
+        log.warning("MetaTrader 5 is not available here; recording IQ Option and PocketOption only")
+    else:
+        raise SystemExit(
+            "Nothing to record as a reference feed.\n"
+            "On Windows, open MetaTrader 5 and install MetaTrader5.\n"
+            "Or set IQOption.ssid to record IQ Option ticks and candles.")
+
     writer = TickWriter(args.data)
     counts: Counter = Counter()
 
-    # Extra terminals: the MetaTrader5 package talks to one terminal at a time.
     multi = len(feeds) > 1
-    if not multi:
+    if feeds and not multi:
         feeds[0].start()
 
     client = POClient(cfg)
@@ -69,7 +91,6 @@ async def record(args) -> None:
     client.on_raw_price = on_raw_price
     client_task = asyncio.create_task(client.run())
 
-    iq = None
     iq_task = None
     if cfg.iq_ready():
         iq = IQClient(cfg)
@@ -78,14 +99,19 @@ async def record(args) -> None:
             writer.write("iq", time.time(), symbol, open_, high, low, close, f"{t:.3f}")
             counts["iq"] += 1
 
-        iq.on_candle = on_candle
-        iq_task = asyncio.create_task(iq.run())
-        log.info("also recording IQ Option 1-second candles")
-    elif cfg.volatility_source == "iqoption":
-        log.warning("volatility is set to iqoption but IQOption.ssid is empty; IQ candles will not be recorded")
+        def on_tick(symbol, bid, ask, point) -> None:
+            writer.write("iq_ticks", time.time(), symbol, bid, ask, point)
+            counts["iq_ticks"] += 1
 
-    log.info("recording %d feed(s), %d MT5 symbols and %d PocketOption symbols to %s/",
-             len(feeds), len(feed_symbols), len(cfg.symbols), args.data)
+        iq.on_candle = on_candle
+        iq.on_tick = on_tick
+        iq_task = asyncio.create_task(iq.run())
+        log.info("also recording IQ Option live ticks and 1-second candles")
+    elif cfg.volatility_source == "iqoption" or cfg.signal_feed == "iq":
+        log.warning("IQ Option is selected but IQOption.ssid is empty; IQ prices will not be recorded")
+
+    log.info("recording %d MT5 feed(s), IQ Option %s, %d PocketOption symbols to %s/",
+             len(feeds), "on" if iq_task else "off", len(cfg.symbols), args.data)
 
     end = time.time() + args.hours * 3600
     last_flush = last_report = last_payout = time.time()
@@ -122,7 +148,7 @@ async def record(args) -> None:
             iq_task.cancel()
         await asyncio.gather(*[t for t in (client_task, iq_task) if t], return_exceptions=True)
         writer.close()
-        if not multi:
+        if feeds and not multi:
             feeds[0].stop()
         log.info("stopped: %s", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
 

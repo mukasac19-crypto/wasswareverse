@@ -1,7 +1,8 @@
 """Quick look at recorded data: how much was saved, and how far PocketOption trails MT5.
 
-    python peek.py                      # all days in data/
+    python peek.py                      # all days in data/, every recorded feed
     python peek.py --data data-real     # the real-account recording
+    python peek.py --feed iq            # one feed only
 
 Safe to run while record.py is still writing (it reads up to the last flush).
 
@@ -17,7 +18,7 @@ import math
 import random
 from bisect import bisect_right
 
-from pobot.tickstore import list_days, load_day
+from pobot.tickstore import list_days, list_feeds, load_day
 
 LAGS_MS = list(range(0, 2001, 50))
 WINDOW = 1.0          # seconds of movement compared
@@ -72,6 +73,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="data")
     ap.add_argument("--days", nargs="*")
+    ap.add_argument("--feed", default="", help="one feed: mt5, mt5_NAME, iq, or iq_candles")
     args = ap.parse_args()
     days = args.days or list_days(args.data)
     if not days:
@@ -79,35 +81,40 @@ def main() -> None:
     rng = random.Random(1)
 
     for day in days:
-        mt5, po = load_day(args.data, day)
-        print(f"\n=== {args.data}/{day} ===")
-        print(f"{'pair':8s} {'MT5 ticks':>10s} {'PO prices':>10s} {'hours':>6s} {'PO gap':>7s}  "
-              f"{'lag':>6s} {'match':>6s} {'@0ms':>6s} {'@450ms':>7s}  verdict")
-        for sym in sorted(po):
-            pt, pp = po[sym]
-            hours = (pt[-1] - pt[0]) / 3600 if len(pt) > 1 else 0
-            gaps = sorted(pt[i + 1] - pt[i] for i in range(0, len(pt) - 1, max(1, len(pt) // 5000)))
-            gap_ms = gaps[len(gaps) // 2] * 1000 if gaps else float("nan")
-            n_mt = len(mt5[sym][0]) if sym in mt5 else 0
-            line = f"{sym:8s} {n_mt:10d} {len(pt):10d} {hours:6.1f} {gap_ms:5.0f}ms  "
-            if n_mt < 100 or len(pt) < 100:
-                print(line + "  (not enough data)")
-                continue
-            curve = lag_curve(mt5[sym], po[sym], rng)
-            good = {k: v for k, v in curve.items() if not math.isnan(v)}
-            if not good:
-                print(line + "  (no overlap)")
-                continue
-            best = max(good, key=good.get)
-            c0, c450 = good.get(0, float("nan")), good.get(450, float("nan"))
-            if best >= 700:
-                verdict = "lags past the 450 ms hold: worth testing"
-            elif best >= 450:
-                verdict = "borderline"
-            else:
-                verdict = "lag shorter than the hold: no edge"
-            print(line + f"{best:4d}ms {good[best]:6.2f} {c0:6.2f} {c450:7.2f}  {verdict}")
-    print("\nlag = how far PocketOption trails MT5. match = how closely the two agree at that lag "
+        feeds = [args.feed] if args.feed else [f for f in list_feeds(args.data, day) if f != "iq_candles"]
+        if not feeds:
+            feeds = ["mt5"]
+        _, po = load_day(args.data, day)
+        for feed in feeds:
+            ref, _ = load_day(args.data, day, feed)
+            print(f"\n=== {args.data}/{day}  feed {feed} ===")
+            print(f"{'pair':8s} {'ref ticks':>10s} {'PO prices':>10s} {'hours':>6s} {'PO gap':>7s}  "
+                  f"{'lag':>6s} {'match':>6s} {'@0ms':>6s} {'@450ms':>7s}  verdict")
+            for sym in sorted(po):
+                pt, pp = po[sym]
+                hours = (pt[-1] - pt[0]) / 3600 if len(pt) > 1 else 0
+                gaps = sorted(pt[i + 1] - pt[i] for i in range(0, len(pt) - 1, max(1, len(pt) // 5000)))
+                gap_ms = gaps[len(gaps) // 2] * 1000 if gaps else float("nan")
+                n_mt = len(ref[sym][0]) if sym in ref else 0
+                line = f"{sym:8s} {n_mt:10d} {len(pt):10d} {hours:6.1f} {gap_ms:5.0f}ms  "
+                if n_mt < 100 or len(pt) < 100:
+                    print(line + "  (not enough data)")
+                    continue
+                curve = lag_curve(ref[sym], po[sym], rng)
+                good = {k: v for k, v in curve.items() if not math.isnan(v)}
+                if not good:
+                    print(line + "  (no overlap)")
+                    continue
+                best = max(good, key=good.get)
+                c0, c450 = good.get(0, float("nan")), good.get(450, float("nan"))
+                if best >= 700:
+                    verdict = "lags past the 450 ms hold: worth testing"
+                elif best >= 450:
+                    verdict = "borderline"
+                else:
+                    verdict = "lag shorter than the hold: no edge"
+                print(line + f"{best:4d}ms {good[best]:6.2f} {c0:6.2f} {c450:7.2f}  {verdict}")
+    print("\nlag = how far PocketOption trails that feed. match = how closely the two agree at that lag "
           "(1.00 = identical moves, under 0.30 = they barely move together).")
 
 

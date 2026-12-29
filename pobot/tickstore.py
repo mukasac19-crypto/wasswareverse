@@ -5,6 +5,7 @@ Layout (one folder per UTC day):
     data/2026-11-20/mt5.csv.gz         receive_time,symbol,bid,ask[,point]
     data/2026-11-20/mt5_NAME.csv.gz    extra MT5 terminal / broker, same columns
     data/2026-11-20/iq.csv.gz          receive_time,symbol,open,high,low,close,candle_time
+    data/2026-11-20/iq_ticks.csv.gz    receive_time,symbol,bid,ask,point
     data/2026-11-20/po.csv.gz          receive_time,symbol,price,server_time
     data/2026-11-20/payout.csv.gz      receive_time,symbol,payout_percent
 
@@ -79,23 +80,19 @@ def load_ticks(path: Path) -> dict[str, tuple[array, array, array]]:
 def load_day(root: str | Path, day: str, feed: str = "mt5"):
     """Returns (ref, po): {symbol: (times, bids, asks)} and {symbol: (times, prices)}.
 
-    `feed` is "mt5" for the primary terminal, or "mt5_NAME" / "iq" for extras.
-    IQ Option rows are stored as bid=low, ask=high so the rest of the tools can
-    treat them like ticks.
+    `feed` is "mt5" for the primary terminal, or "mt5_NAME" / "iq" / "iq_candles".
+    IQ Option ticks are preferred for "iq". Old candle-only files still load,
+    using bid=low and ask=high so the rest of the tools can treat them like ticks.
     """
     folder = Path(root) / day
-    if feed == "iq":
-        ref: dict[str, tuple[array, array, array]] = {}
-        for line in _read_lines(folder / "iq.csv.gz"):
-            parts = line.rstrip("\n").split(",")
-            if len(parts) < 6:
-                continue
-            try:
-                t, high, low = float(parts[0]), float(parts[3]), float(parts[4])
-            except ValueError:
-                continue
-            cols = ref.setdefault(parts[1], (array("d"), array("d"), array("d")))
-            cols[0].append(t), cols[1].append(low), cols[2].append(high)
+    if feed in ("iq", "iq_ticks"):
+        tick_path = folder / "iq_ticks.csv.gz"
+        if tick_path.exists():
+            ref = load_ticks(tick_path)
+        else:
+            ref = load_iq_candles(folder)
+    elif feed == "iq_candles":
+        ref = load_iq_candles(folder)
     else:
         name = "mt5" if feed == "mt5" else feed
         ref = load_ticks(folder / f"{name}.csv.gz")
@@ -112,6 +109,21 @@ def load_day(root: str | Path, day: str, feed: str = "mt5"):
         cols = po.setdefault(parts[1], (array("d"), array("d")))
         cols[0].append(t), cols[1].append(price)
     return ref, po
+
+
+def load_iq_candles(folder: Path) -> dict[str, tuple[array, array, array]]:
+    ref: dict[str, tuple[array, array, array]] = {}
+    for line in _read_lines(folder / "iq.csv.gz"):
+        parts = line.rstrip("\n").split(",")
+        if len(parts) < 6:
+            continue
+        try:
+            t, high, low = float(parts[0]), float(parts[3]), float(parts[4])
+        except ValueError:
+            continue
+        cols = ref.setdefault(parts[1], (array("d"), array("d"), array("d")))
+        cols[0].append(t), cols[1].append(low), cols[2].append(high)
+    return ref
 
 
 def load_payouts(root: str | Path, day: str) -> dict[str, tuple[array, array]]:
@@ -136,8 +148,12 @@ def list_feeds(root: str | Path, day: str) -> list[str]:
     if (folder / "mt5.csv.gz").exists():
         names.append("mt5")
     names.extend(sorted(p.name[:-7] for p in folder.glob("mt5_*.csv.gz")))
-    if (folder / "iq.csv.gz").exists():
+    if (folder / "iq_ticks.csv.gz").exists():
         names.append("iq")
+    elif (folder / "iq.csv.gz").exists():
+        names.append("iq")
+    if (folder / "iq.csv.gz").exists():
+        names.append("iq_candles")
     return names
 
 

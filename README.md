@@ -74,6 +74,8 @@ edge. These two tools test new ideas against that handicap without trading.
     python replay.py --strategy fade  --grid --train DAY1 DAY2 --test DAY3
     python replay.py --strategy cross --grid --train DAY1 DAY2 --test DAY3
     python replay.py --walk-forward --train-span 2 --test-span 1
+    python replay.py --compare-feeds --delay 0.45
+    python peek.py                       # lag of every recorded feed vs PocketOption
     python summary.py                    # trades.csv and recordings
 
 * `fade` (idea A): after an unusually large jump, bet it partly reverses.
@@ -83,9 +85,14 @@ edge. These two tools test new ideas against that handicap without trading.
 * Only the `--test` or walk-forward result counts. The bar: 300+ trades with
   the 95% low end of the win rate above break-even.
 
-`record.py` can also save extra MT5 terminals (`Feeds.mt5`, files named
-`mt5_NAME.csv.gz`) and, if `IQOption.ssid` is set, IQ Option 1-second candles
-(`iq.csv.gz`). Replay `--feed mt5_NAME` or `--feed iq` to choose the signal feed.
+`record.py` saves every feed that is configured, on one clock:
+
+* MT5 ticks (`mt5.csv.gz`, plus `mt5_NAME.csv.gz` for extra terminals)
+* IQ Option live ticks (`iq_ticks.csv.gz`) and 1-second candles (`iq.csv.gz`), if `IQOption.ssid` is set
+* PocketOption quotes and payouts
+
+Replay `--feed mt5_NAME` or `--feed iq` to choose the signal feed.
+`--compare-feeds` runs the baseline on each recorded feed.
 
 ## How to test a strategy safely
 
@@ -103,7 +110,7 @@ The built-in simulation invents a lag, so it cannot pass this bar.
 In `settings.example.json`:
 
 * `Feeds.volatility`: `mt5` (default) or `iqoption` (needs `IQOption.ssid`)
-* `Feeds.signal`: which recorded/live feed drives impulses (`mt5` by default)
+* `Feeds.signal`: `mt5` (default), `iq` for IQ Option live ticks, or a `Feeds.mt5` name
 * `Limits.minImpulse`, `minGap`, `maxQuoteAgeMs`
 * `Feeds.pairAllow`, `Feeds.tradingHours` (UTC, e.g. `"8-16"`)
 * `Limits.usdConfirm`: trade EURUSD/USDCHF only when both agree on the USD move
@@ -114,9 +121,10 @@ Leave them at 0 / empty / false to keep the original behaviour.
 
 ## Running against real services
 
-Live trading and recording need **Windows**, a logged-in MetaTrader 5 terminal,
-and `pip install -r requirements.txt`. The MetaTrader5 package is Windows-only.
-Simulation and tests run on any OS.
+Live MT5 trading and MT5 recording need **Windows**, a logged-in MetaTrader 5
+terminal, and `pip install -r requirements.txt`. The MetaTrader5 package is
+Windows-only. IQ Option ticks can be recorded on any OS once `IQOption.ssid`
+is set. Simulation and tests run on any OS.
 
     pip install -r requirements.txt
 
