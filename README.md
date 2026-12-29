@@ -103,7 +103,13 @@ Do this in your own browser, on your own account. Paste the value only into loca
 * **PocketOption:** log in, open DevTools, Application or Storage, Cookies, and copy the demo session or `ci_session` value. Also copy your numeric `uid`.
 * **IQ Option:** log in, open DevTools, Application, Cookies, `iqoption.com`, and copy the `ssid` cookie.
 * **Exnova:** log in at the Exnova site, open DevTools, Application, Cookies, and copy the `ssid` cookie. Exnova uses the same kind of websocket session as IQ Option, on `ws.trade.exnova.com`.
-* **Olymp Trade:** log in, open DevTools, Network, WS, refresh, open the `ws.olymptrade.com` connection, and copy the `access_token` cookie value.
+* **Olymp Trade:** log in at `https://olymptrade.com` on your own account. Press F12, open **Network**, click the **WS** filter, then reload the page. Click the websocket whose URL starts with `wss://ws.olymptrade.com/otp`. Under **Headers**, find **Request Headers** and the `Cookie` line. Copy only the value after `access_token=` and before the next `;`. Do not copy the words `access_token=`, the rest of the cookie line, or a different cookie such as `session`. Paste that value into `OlympTrade.accessToken` in local `settings.json`. The cookie is often hidden from the Application tab, so use the websocket request. Tokens expire, often within a day or two.
+
+If Olymp Trade saves 0 rows, run:
+
+    python record.py --hours 0.02 --debug-olymp
+
+That prints the first 30 Olymp Trade frames with token, cookie, session, and auth values replaced by `<redacted>`. Paste that console output if you want the frames inspected. Do not paste `settings.json` or the token.
 
 These sessions expire. If recording stops with an auth error, copy a fresh value. Each feed stays off while its field is empty.
 

@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -32,8 +33,12 @@ class BrokerParseTests(unittest.TestCase):
         self.assertEqual([(s, p) for s, p, _t in got], [("EURUSD", 1.10123), ("USDCHF", 0.901)])
         self.assertIsNone(normalize_pair("USDCHF_OTC"))
         frames = subscribe_messages("EURUSD")
-        self.assertIn('"e": 12', frames[0])
-        self.assertIn('"pair": "EURUSD"', frames[1])
+        first = json.loads(frames[0])[0]
+        second = json.loads(frames[1])[0]
+        self.assertEqual(first["e"], 12)
+        self.assertEqual(second["e"], 280)
+        self.assertEqual(first["d"], [{"pair": "EURUSD"}])
+        self.assertEqual(len(first["uuid"]), 18)
 
     def test_settings_keep_extra_feeds_off_by_default(self):
         cfg = config.load(ROOT / "settings.example.json")

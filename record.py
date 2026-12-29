@@ -2,6 +2,7 @@
 
     python record.py --hours 24
     python record.py --settings settings.json --data data --hours 72
+    python record.py --hours 0.02 --debug-olymp
 
 Use the DEMO settings (settings.json): only prices are needed, and demo prices
 are the same stream. It can run next to a trading bot.
@@ -133,8 +134,10 @@ async def record(args) -> None:
         extra_tasks.append(asyncio.create_task(exnova.run()))
         log.info("also recording Exnova live ticks and 1-second candles")
 
+    olymp = None
     if cfg.olymp_ready():
-        olymp = OlympClient(cfg)
+        counts["olymp"] = 0
+        olymp = OlympClient(cfg, debug=args.debug_olymp)
 
         def on_olymp_tick(symbol, bid, ask, point) -> None:
             writer.write("olymp", time.time(), symbol, bid, "")
@@ -143,6 +146,9 @@ async def record(args) -> None:
         olymp.on_tick = on_olymp_tick
         extra_tasks.append(asyncio.create_task(olymp.run()))
         log.info("also recording Olymp Trade live quotes")
+        if args.debug_olymp:
+            log.info("Olymp Trade debug is on: the first %d frames are printed with secrets redacted",
+                     30)
 
     log.info("recording %d MT5 feed(s), IQ %s, Exnova %s, Olymp %s, %d PocketOption symbols to %s/",
              len(feeds), "on" if iq_task else "off",
@@ -190,6 +196,11 @@ async def record(args) -> None:
         if feeds and not multi:
             feeds[0].stop()
         log.info("stopped: %s", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        if olymp is not None and counts["olymp"] == 0:
+            log.warning(
+                "Olymp Trade saved 0 rows. %s",
+                "Auth failed." if olymp.auth_failed else
+                "See the Olymp warnings above, or re-run with --debug-olymp.")
 
 
 def main() -> None:
@@ -197,6 +208,8 @@ def main() -> None:
     ap.add_argument("--settings", default="settings.json")
     ap.add_argument("--data", default="data")
     ap.add_argument("--hours", type=float, default=24)
+    ap.add_argument("--debug-olymp", action="store_true",
+                    help="print the first Olymp Trade frames with tokens redacted")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
     try:

@@ -20,6 +20,17 @@ class Rule:
     threshold: float
 
 
+def _olymp_token(block: dict) -> str:
+    """Keep only the access_token value, even if a Cookie header was pasted."""
+    raw = str(block.get("accessToken", "") or block.get("access_token", "") or "")
+    text = raw.strip().strip('"').strip("'")
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+    if "access_token=" in text:
+        text = text.split("access_token=", 1)[1].split(";", 1)[0].strip().strip('"').strip("'")
+    return text
+
+
 def parse_rules(lines: list[str]) -> list[Rule]:
     rules = []
     for line in lines:
@@ -206,7 +217,7 @@ def load(path: str | Path) -> Config:
         iq_email=str(iq.get("email", "")),
         iq_password=str(iq.get("password", "")),
         exnova_ssid=str(exnova.get("ssid", "")),
-        olymp_token=str(olymp.get("accessToken", "") or olymp.get("access_token", "")),
+        olymp_token=_olymp_token(olymp),
     )
 
 
