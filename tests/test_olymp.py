@@ -1,0 +1,169 @@
+import asyncio
+import json
+import logging
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from pobot.olymp_client import (
+    OlympClient, clean_token, connection_headers, looks_like_auth_failure,
+    parse_ticks, redact, subscribe_messages,
+)
+
+TOKEN = "olymp-test-token-value-do-not-leak"
+T0 = 1_800_000_000.0
+
+
+class FakeWS:
+    def __init__(self, incoming):
+        self.incoming = list(incoming)
+        self.sent = []
+
+    async def send(self, text):
+        self.sent.append(text)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.incoming:
+            return self.incoming.pop(0)
+        await asyncio.sleep(30)
+        raise StopAsyncIteration
+
+
+class FakeConn:
+    def __init__(self, ws):
+        self.ws = ws
+
+    async def __aenter__(self):
+        return self.ws
+
+    async def __aexit__(self, *args):
+        return False
+
+
+def _cfg(token=TOKEN):
+    return SimpleNamespace(olymp_token=token, symbols=["EURUSD", "USDCHF"])
+
+
+class OlympParseTests(unittest.TestCase):
+    def test_token_accepts_cookie_header_and_raw_value(self):
+        self.assertEqual(clean_token(TOKEN), TOKEN)
+        self.assertEqual(
+            clean_token(f"Cookie: access_token={TOKEN}; other=abc"),
+            TOKEN)
+        self.assertEqual(clean_token(f"access_token={TOKEN}"), TOKEN)
+
+    def test_headers_send_cookie_origin_and_browser_user_agent(self):
+        headers = connection_headers(TOKEN)
+        self.assertEqual(headers["Cookie"], f"access_token={TOKEN}")
+        self.assertEqual(headers["Origin"], "https://olymptrade.com")
+        self.assertIn("Mozilla/5.0", headers["User-Agent"])
+
+    def test_subscribe_includes_uuid_and_pair_object(self):
+        frames = [json.loads(text)[0] for text in subscribe_messages("USDCHF")]
+        self.assertEqual([frame["e"] for frame in frames], [12, 280])
+        for frame in frames:
+            self.assertEqual(frame["t"], 2)
+            self.assertEqual(frame["d"], [{"pair": "USDCHF"}])
+            self.assertEqual(len(frame["uuid"]), 18)
+            self.assertTrue(frame["uuid"].isalnum())
+
+    def test_parser_reads_ticks_and_alternate_field_names(self):
+        message = [{"e": 1, "d": [
+            {"p": "EURUSD", "q": 1.10123, "t": T0},
+            {"pair": "USD/CHF", "price": "0.901", "time": T0},
+            {"p": "EURUSD_OTC", "q": 1.2, "t": T0},
+        ]}]
+        got = parse_ticks(message)
+        self.assertEqual([(s, p) for s, p, _t in got], [("EURUSD", 1.10123), ("USDCHF", 0.901)])
+
+    def test_parser_accepts_a_single_object_and_bytes_are_handled_by_client(self):
+        got = parse_ticks({"e": "1", "d": {"p": "EURUSD", "q": 1.2, "t": T0}})
+        self.assertEqual(got[0][0], "EURUSD")
+
+    def test_auth_failure_text_is_detected(self):
+        self.assertTrue(looks_like_auth_failure([{"e": 0, "error": "unauthorized"}]))
+        self.assertFalse(looks_like_auth_failure([{"e": 1, "d": [{"p": "EURUSD", "q": 1.1}]}]))
+
+    def test_redact_hides_token_cookie_and_session_fields(self):
+        raw = json.dumps({
+            "Cookie": f"access_token={TOKEN}",
+            "access_token": TOKEN,
+            "session": "sess-secret",
+            "note": TOKEN,
+        })
+        safe = redact(raw, TOKEN)
+        self.assertNotIn(TOKEN, safe)
+        self.assertNotIn("sess-secret", safe)
+        self.assertIn("<redacted>", safe)
+
+
+class OlympClientTests(unittest.IsolatedAsyncioTestCase):
+    async def _run_with(self, incoming, debug=False, wait=0.05):
+        ws = FakeWS(incoming)
+        client = OlympClient(_cfg(), debug=debug, tick_wait_s=wait,
+                             connect=lambda headers: FakeConn(ws))
+        got = []
+        client.on_tick = lambda symbol, bid, ask, point: got.append((symbol, bid))
+        task = asyncio.create_task(client.run())
+        await asyncio.sleep(0.12)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        return client, ws, got
+
+    async def test_tick_fixture_is_saved_and_subscribe_is_sent(self):
+        tick = json.dumps([{"e": 1, "d": [{"p": "EURUSD", "q": 1.085, "t": T0}]}])
+        client, ws, got = await self._run_with([tick])
+        self.assertEqual(got, [("EURUSD", 1.085)])
+        self.assertEqual(client.ticks, 1)
+        sent = [json.loads(text)[0]["e"] for text in ws.sent]
+        self.assertIn(12, sent)
+        self.assertIn(280, sent)
+        self.assertIn(90, sent)
+        self.assertTrue(all("uuid" in json.loads(text)[0] for text in ws.sent))
+
+    async def test_unknown_event_is_counted_once_and_no_tick_warns(self):
+        unknown = json.dumps([{"e": 777, "d": []}])
+        with self.assertLogs("olymp", level="INFO") as captured:
+            client, _ws, got = await self._run_with([unknown, unknown], wait=0.05)
+        self.assertEqual(got, [])
+        self.assertEqual(client.unknown_events["777"], 2)
+        text = "\n".join(captured.output)
+        self.assertEqual(text.count("event 777 seen"), 1)
+        self.assertIn("no ticks arrived", text)
+        self.assertNotIn(TOKEN, text)
+
+    async def test_auth_failure_frame_warns_without_printing_token(self):
+        frame = json.dumps([{"e": 3, "error": "unauthorized", "token": TOKEN}])
+        with self.assertLogs("olymp", level="INFO") as captured:
+            client, _ws, _got = await self._run_with([frame], wait=0.2)
+        self.assertTrue(client.auth_failed)
+        text = "\n".join(captured.output)
+        self.assertIn("auth failed", text)
+        self.assertNotIn(TOKEN, text)
+
+    async def test_debug_prints_redacted_frames(self):
+        frame = json.dumps([{"e": 55, "d": [{"access_token": TOKEN, "session": "abc"}]}])
+        with self.assertLogs("olymp", level="INFO") as captured:
+            await self._run_with([frame], debug=True, wait=0.2)
+        text = "\n".join(captured.output)
+        self.assertIn("olymp debug", text)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("<redacted>", text)
+
+    async def test_binary_tick_frame_is_decoded(self):
+        tick = json.dumps([{"e": 1, "d": [{"p": "USDCHF", "q": 0.9, "t": T0}]}]).encode()
+        _client, _ws, got = await self._run_with([tick])
+        self.assertEqual(got, [("USDCHF", 0.9)])
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    unittest.main()
