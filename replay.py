@@ -1,0 +1,430 @@
+"""Test strategies on recorded prices, with the real account's handicap built in.
+
+Every simulated trade is entered at PocketOption's own price `--delay` seconds
+after the signal (0.45 s = the measured real-account hold) and settled at
+PocketOption's price `expiry` seconds after entry. Payout per $1 win is
+`--payout` (real account: about 0.72-0.80).
+
+Strategies
+  baseline  the current bot: follow a fast MT5 jump. Use it to check the
+            simulator: --delay 0.016 should look like demo (~70%),
+            --delay 0.45 like the real account (~50%).
+  fade      idea A: after an unusually large jump, bet it partly reverses.
+  cross     idea B: build a cross pair (e.g. EURCAD) from the two majors on
+            MT5 and trade when PocketOption's cross has not caught up yet.
+  streak    PocketVision's idea on REAL-market pairs: after n same-colour
+            1-minute PocketOption candles, ride (same way) or fade (reverse).
+  combo     both together: an MT5 impulse while a streak of n candles is
+            running, either agreeing with the streak or against it.
+
+Examples
+  python replay.py --strategy baseline --delay 0.016
+  python replay.py --strategy fade --grid
+  python replay.py --strategy cross --grid --train 2026-11-20 2026-11-21 --test 2026-11-22
+
+A grid tries many settings and lists the best. Best-of-many always looks good
+by luck, so judge an idea only on --test days it was not tuned on.
+"""
+from __future__ import annotations
+
+import argparse
+import itertools
+import math
+import statistics
+from bisect import bisect_right
+from dataclasses import dataclass
+
+from pobot import config
+from pobot.strategy import NO_TRADE, Strategy
+from pobot.tickstore import list_days, load_day
+
+CROSSES = {   # cross: (leg a, leg b, how to combine)
+    "EURCAD": ("EURUSD", "USDCAD", "mul"), "EURCHF": ("EURUSD", "USDCHF", "mul"),
+    "EURGBP": ("EURUSD", "GBPUSD", "div"), "EURAUD": ("EURUSD", "AUDUSD", "div"),
+    "GBPCAD": ("GBPUSD", "USDCAD", "mul"), "GBPCHF": ("GBPUSD", "USDCHF", "mul"),
+    "AUDCAD": ("AUDUSD", "USDCAD", "mul"), "AUDCHF": ("AUDUSD", "USDCHF", "mul"),
+    "AUDJPY": ("AUDUSD", "USDJPY", "mul"), "CADCHF": ("USDCHF", "USDCAD", "div"),
+}
+OFFSET_ALPHA = 0.002     # how quickly the normal feed-vs-PocketOption difference is learned
+WARMUP = 300             # updates before an offset is trusted
+COOLDOWN = 1.0           # seconds between signals on the same pair
+
+
+def point(symbol: str) -> float:
+    return 0.001 if "JPY" in symbol else 0.00001
+
+
+@dataclass
+class Candidate:
+    t: float
+    symbol: str
+    action: str          # "call" / "put"
+    strength: float      # impulse/need for fade, gap in points for cross
+    move: dict           # cross only: synthetic move over each freshness window
+    ref: float           # feed price at the signal, after removing the normal offset
+
+
+@dataclass
+class Trade:
+    t: float
+    symbol: str
+    action: str
+    result: int          # 1 win, -1 loss, 0 tie
+    edge: float | None   # head start at entry, in points (positive = good)
+
+
+class Day:
+    def __init__(self, root: str, day: str):
+        self.name = day
+        self.mt5, self.po = load_day(root, day)
+
+    def po_at(self, symbol: str, t: float, max_age: float = 5.0) -> float | None:
+        cols = self.po.get(symbol)
+        if not cols:
+            return None
+        times, prices = cols
+        i = bisect_right(times, t) - 1
+        if i < 0 or t - times[i] > max_age:
+            return None
+        return prices[i]
+
+
+def settle(day: Day, c: Candidate, action: str, delay: float, expiry: float) -> Trade | None:
+    entry_t = c.t + delay
+    entry = day.po_at(c.symbol, entry_t)
+    exit_ = day.po_at(c.symbol, entry_t + expiry)
+    if entry is None or exit_ is None:
+        return None
+    sign = 1 if action == "call" else -1
+    move = (exit_ - entry) * sign
+    result = 1 if move > 1e-12 else (-1 if move < -1e-12 else 0)
+    edge = (c.ref - entry) * sign / point(c.symbol)
+    return Trade(c.t, c.symbol, action, result, edge)
+
+
+# ---- candidate signals -----------------------------------------------------------
+
+def impulse_candidates(day: Day, cfg) -> list[Candidate]:
+    """Run the bot's own impulse logic over each pair's recorded MT5 ticks."""
+    strat = Strategy(cfg)
+    out = []
+    for symbol in cfg.symbols:
+        if symbol not in day.mt5 or symbol not in day.po:
+            continue
+        times, bids, asks = day.mt5[symbol]
+        offset, n = 0.0, 0
+        for t, bid, ask in zip(times, bids, asks):
+            sig = strat.on_feed(symbol, bid, ask, t)
+            mid = (bid + ask) / 2
+            po = day.po_at(symbol, t)
+            if po is not None:
+                diff = mid - po
+                offset = diff if n == 0 else offset + OFFSET_ALPHA * (diff - offset)
+                n += 1
+            if sig is None or n < WARMUP or sig.need >= NO_TRADE:
+                continue
+            out.append(Candidate(t, symbol, sig.action, sig.impulse / sig.need, {}, sig.price - offset))
+    return out
+
+
+def po_candles(day: Day, symbol: str, minute: float = 60.0) -> list[tuple[float, int, int]]:
+    """PocketOption's 1-minute candles, as (close time, colour, streak length at close).
+
+    Colour is +1 green, -1 red, 0 doji. A doji or a missing minute resets the
+    streak, so only back-to-back candles of one colour count (as in PocketVision).
+    The last, unfinished candle is left out.
+    """
+    times, prices = day.po[symbol]
+    out: list[tuple[float, int, int]] = []
+    bucket = open_ = close = None
+    prev_bucket, prev_colour, streak = None, 0, 0
+    for t, p in zip(times, prices):
+        b = int(t // minute)
+        if b != bucket:
+            if bucket is not None:
+                colour = (close > open_) - (close < open_)
+                if prev_bucket is None or bucket != prev_bucket + 1 or colour == 0:
+                    streak = 1 if colour else 0
+                else:
+                    streak = streak + 1 if colour == prev_colour else 1
+                prev_bucket, prev_colour = bucket, colour
+                out.append(((bucket + 1) * minute, colour, streak))
+            bucket, open_ = b, p
+        close = p
+    return out
+
+
+def streak_candidates(day: Day, symbols: list[str], min_n: int) -> list[Candidate]:
+    """One candidate at each candle close that ends a streak of at least min_n.
+
+    Only pairs that also have MT5 ticks that day are used, which keeps out the
+    weekend OTC feed and pairs PocketOption runs on its own generated prices.
+    """
+    out = []
+    for symbol in symbols:
+        if symbol not in day.po or symbol not in day.mt5:
+            continue
+        for end, colour, n in po_candles(day, symbol):
+            if colour == 0 or n < min_n:
+                continue
+            ref = day.po_at(symbol, end)
+            if ref is None:
+                continue
+            out.append(Candidate(end, symbol, "call" if colour > 0 else "put", n, {}, ref))
+    return out
+
+
+def combo_candidates(day: Day, cfg) -> list[Candidate]:
+    """MT5 impulses, each tagged with the PocketOption streak that was running when it fired."""
+    cache: dict[str, tuple[list[float], list[tuple[float, int, int]]]] = {}
+    out = []
+    for c in impulse_candidates(day, cfg):
+        if c.symbol not in cache:
+            candles = po_candles(day, c.symbol)
+            cache[c.symbol] = ([k[0] for k in candles], candles)
+        ends, candles = cache[c.symbol]
+        i = bisect_right(ends, c.t) - 1
+        if i < 0 or c.t - ends[i] > 60:
+            continue
+        _, colour, n = candles[i]
+        if colour == 0 or n == 0:
+            continue
+        agree = (colour > 0) == (c.action == "call")
+        out.append(Candidate(c.t, c.symbol, c.action, n, {"agree": agree}, c.ref))
+    return out
+
+
+def cross_candidates(day: Day, symbols: list[str], windows: tuple[float, ...], min_gap: float) -> list[Candidate]:
+    """Synthetic cross from two MT5 majors versus PocketOption's cross price."""
+    out = []
+    for cross in symbols:
+        if cross not in CROSSES or cross not in day.po:
+            continue
+        a, b, how = CROSSES[cross]
+        if a not in day.mt5 or b not in day.mt5:
+            continue
+        pt = point(cross)
+        ta, ba, aa = day.mt5[a]
+        tb, bb, ab = day.mt5[b]
+        i = j = 0
+        mid_a = mid_b = None
+        offset, n = 0.0, 0
+        history: list[tuple[float, float]] = []   # (t, synthetic) within the longest window
+        start = 0
+        longest = max(windows)
+        while i < len(ta) or j < len(tb):
+            if j >= len(tb) or (i < len(ta) and ta[i] <= tb[j]):
+                t = ta[i]; mid_a = (ba[i] + aa[i]) / 2; i += 1
+            else:
+                t = tb[j]; mid_b = (bb[j] + ab[j]) / 2; j += 1
+            if mid_a is None or mid_b is None:
+                continue
+            synth = mid_a * mid_b if how == "mul" else mid_a / mid_b
+            po = day.po_at(cross, t)
+            if po is None:
+                continue
+            diff = synth - po
+            offset = diff if n == 0 else offset + OFFSET_ALPHA * (diff - offset)
+            n += 1
+            history.append((t, synth))
+            while history[start][0] < t - longest:
+                start += 1
+            if start > 5000:                       # keep the list short
+                history = history[start:]
+                start = 0
+            if n < WARMUP:
+                continue
+            gap = (synth - offset - po) / pt
+            if abs(gap) < min_gap:
+                continue
+            moves = {}
+            for w in windows:
+                k = start
+                while history[k][0] < t - w:
+                    k += 1
+                moves[w] = (synth - history[k][1]) / pt
+            out.append(Candidate(t, cross, "call" if gap > 0 else "put", abs(gap), moves, synth - offset))
+    return out
+
+
+# ---- turning candidates into trades ------------------------------------------------
+
+def run_rules(day: Day, cands: list[Candidate], strategy: str, params: dict, delay: float,
+              one_per_pair: bool) -> list[Trade]:
+    expiry = params["expiry"]
+    trades = []
+    last_on_pair: dict[str, float] = {}
+    last_any = float("-inf")
+    for c in sorted(cands, key=lambda c: c.t):
+        if strategy == "fade":
+            if c.strength < params["k"]:
+                continue
+            action = "put" if c.action == "call" else "call"
+            wait = max(delay, params["wait"])
+        elif strategy == "cross":
+            if c.strength < params["gap"]:
+                continue
+            m = c.move[params["fresh"]]
+            if abs(m) < params["gap"] / 2 or (m > 0) != (c.action == "call"):
+                continue
+            action, wait = c.action, delay
+        elif strategy == "streak":
+            if c.strength < params["n"]:
+                continue
+            ride = params["mode"] == "ride"
+            action = c.action if ride else ("put" if c.action == "call" else "call")
+            wait = delay
+        elif strategy == "combo":
+            if c.strength < params["n"] or c.move["agree"] != (params["mode"] == "agree"):
+                continue
+            action, wait = c.action, delay
+        else:
+            action, wait = c.action, delay
+        if c.t - last_on_pair.get(c.symbol, float("-inf")) < (expiry if one_per_pair else COOLDOWN):
+            continue
+        if c.t - last_any < COOLDOWN:              # the bot's shared pause
+            continue
+        trade = settle(day, c, action, wait, expiry)
+        if trade is None:
+            continue
+        trades.append(trade)
+        last_on_pair[c.symbol] = c.t
+        last_any = c.t
+    return trades
+
+
+def grid_for(strategy: str, args) -> list[dict]:
+    expiries = args.expiry or [60]
+    if not args.grid:
+        if strategy == "fade":
+            return [{"k": args.k, "wait": args.wait, "expiry": expiries[0]}]
+        if strategy == "cross":
+            return [{"gap": args.gap, "fresh": args.fresh, "expiry": expiries[0]}]
+        if strategy == "streak":
+            return [{"n": args.n, "mode": args.mode or "ride", "expiry": expiries[0]}]
+        if strategy == "combo":
+            return [{"n": args.n, "mode": args.mode or "agree", "expiry": expiries[0]}]
+        return [{"expiry": e} for e in expiries]
+    if strategy == "streak":
+        return [{"n": n, "mode": m, "expiry": e}
+                for n, m, e in itertools.product((3, 4, 5, 6, 7), ("ride", "fade"), args.expiry or [30, 60])]
+    if strategy == "combo":
+        return [{"n": n, "mode": m, "expiry": e}
+                for n, m, e in itertools.product((1, 2, 3, 4), ("agree", "against"), args.expiry or [30, 60])]
+    if strategy == "fade":
+        return [{"k": k, "wait": w, "expiry": e}
+                for k, w, e in itertools.product((1.5, 2.0, 3.0), (0.0, 1.0, 3.0), args.expiry or [30, 60])]
+    if strategy == "cross":
+        return [{"gap": g, "fresh": f, "expiry": e}
+                for g, f, e in itertools.product((3, 5, 8, 12), (0.3, 1.0), args.expiry or [30, 60])]
+    return [{"expiry": e} for e in (args.expiry or [30, 60])]
+
+
+# ---- reporting ---------------------------------------------------------------------
+
+def wilson(wins: int, n: int) -> tuple[float, float]:
+    if n == 0:
+        return 0.0, 0.0
+    z, p = 1.96, wins / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return centre - half, centre + half
+
+
+def summary(trades: list[Trade], payout: float) -> dict:
+    w = sum(t.result == 1 for t in trades)
+    l = sum(t.result == -1 for t in trades)
+    ties = len(trades) - w - l
+    d = w + l
+    lo, hi = wilson(w, d)
+    edges = [t.edge for t in trades if t.edge is not None]
+    profit = w * payout - l
+    return {"n": len(trades), "w": w, "l": l, "ties": ties,
+            "rate": w / d if d else 0.0, "lo": lo, "hi": hi,
+            "per100": 100 * profit / len(trades) if trades else 0.0,
+            "edge": statistics.mean(edges) if edges else 0.0}
+
+
+def describe(params: dict) -> str:
+    return " ".join(f"{k}={v}" for k, v in params.items())
+
+
+def print_row(params: dict, s: dict) -> None:
+    print(f"  {describe(params):32s} trades {s['n']:5d}  win {s['rate']:6.1%} "
+          f"(95%: {s['lo']:5.1%}-{s['hi']:5.1%})  per 100 x $1: {s['per100']:+7.2f}  edge {s['edge']:+5.1f}")
+
+
+def evaluate(days: list[str], args, cfg, combos: list[dict]) -> dict[int, list[Trade]]:
+    results: dict[int, list[Trade]] = {i: [] for i in range(len(combos))}
+    windows = (0.3, 1.0)
+    for name in days:
+        day = Day(args.data, name)
+        if args.strategy == "cross":
+            cands = cross_candidates(day, cfg.symbols, windows, min_gap=min(c["gap"] for c in combos))
+        elif args.strategy == "streak":
+            cands = streak_candidates(day, cfg.symbols, min_n=min(c["n"] for c in combos))
+        elif args.strategy == "combo":
+            cands = combo_candidates(day, cfg)
+        else:
+            cands = impulse_candidates(day, cfg)
+        for i, params in enumerate(combos):
+            results[i].extend(run_rules(day, cands, args.strategy, params, args.delay, args.one_per_pair))
+        print(f"  read {name}: {len(cands)} raw signals")
+    return results
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default="data")
+    ap.add_argument("--settings", default="settings.json", help="only used for the impulse table")
+    ap.add_argument("--strategy", choices=("baseline", "fade", "cross", "streak", "combo"), default="baseline")
+    ap.add_argument("--days", nargs="*", help="days to use (default: all recorded days)")
+    ap.add_argument("--train", nargs="*", help="days to tune on (with --grid)")
+    ap.add_argument("--test", nargs="*", help="days to judge the best setting on")
+    ap.add_argument("--delay", type=float, default=0.45, help="seconds from signal to entry (real account: 0.45)")
+    ap.add_argument("--payout", type=float, default=0.75, help="profit per $1 win (real account: 0.72-0.80)")
+    ap.add_argument("--expiry", type=float, nargs="*", help="seconds, e.g. 30 60")
+    ap.add_argument("--grid", action="store_true", help="try many settings")
+    ap.add_argument("--one-per-pair", action="store_true", help="no new trade on a pair with one still open")
+    ap.add_argument("--k", type=float, default=2.0, help="fade: jump must be k x the required size")
+    ap.add_argument("--wait", type=float, default=0.0, help="fade: extra seconds before entering")
+    ap.add_argument("--gap", type=float, default=5.0, help="cross: points PocketOption must be behind")
+    ap.add_argument("--fresh", type=float, default=0.3, choices=(0.3, 1.0), help="cross: window of the majors' move")
+    ap.add_argument("--n", type=int, default=4, help="streak/combo: candles in a row needed")
+    ap.add_argument("--mode", help="streak: ride or fade; combo: agree or against")
+    ap.add_argument("--min-trades", type=int, default=50, help="ignore grid settings with fewer trades")
+    args = ap.parse_args()
+
+    cfg = config.load(args.settings)
+    available = list_days(args.data)
+    if not available:
+        raise SystemExit(f"No recordings found in {args.data}/. Run record.py first.")
+    train = args.train or args.days or available
+    combos = grid_for(args.strategy, args)
+    breakeven = 1 / (1 + args.payout)
+    print(f"strategy {args.strategy}, entry delay {args.delay * 1000:.0f} ms, payout {args.payout:.2f} "
+          f"(break-even win rate {breakeven:.1%})")
+
+    print(f"\n{'tuning on' if args.test else 'days'}: {', '.join(train)}")
+    results = evaluate(train, args, cfg, combos)
+    rows = [(combos[i], summary(t, args.payout)) for i, t in results.items()]
+    rows = [r for r in rows if r[1]["n"] >= (args.min_trades if args.grid else 1)]
+    rows.sort(key=lambda r: r[1]["per100"], reverse=True)
+    if not rows:
+        raise SystemExit("Too few trades. Record more days or lower --min-trades.")
+    for params, s in rows[:15]:
+        print_row(params, s)
+
+    if args.test:
+        best = rows[0][0]
+        print(f"\njudging the best setting ({describe(best)}) on unseen days: {', '.join(args.test)}")
+        held_out = evaluate(args.test, args, cfg, [best])[0]
+        s = summary(held_out, args.payout)
+        print_row(best, s)
+        verdict = ("PASSES: worth a tiny real test" if s["n"] >= 300 and s["lo"] > breakeven
+                   else "not proven: needs a higher win rate or more trades")
+        print(f"  verdict: {verdict} (bar: 300+ trades with the 95% low end above {breakeven:.1%})")
+
+
+if __name__ == "__main__":
+    main()
