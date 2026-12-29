@@ -107,6 +107,19 @@ Do this in your own browser, on your own account. Paste the value only into loca
 
 These sessions expire. If recording stops with an auth error, copy a fresh value. Each feed stays off while its field is empty.
 
+## Recording folder and damaged files
+
+Do not leave the `data` folder inside OneDrive, or any other sync folder, while `record.py` is running. Sync can copy a half-written gzip and later `peek.py` fails with a decompress error. Use a local folder instead:
+
+    python record.py --hours 24 --data C:\trading-data
+
+Stop a recording with Ctrl+C once and wait until it prints `recording stopped`. The recorder finishes the open gzip files on that stop.
+
+If a file was cut off anyway, `peek.py`, `replay.py`, and `summary.py` keep every complete line they can read and print one warning. To rewrite the damaged files, with a `.bak` backup of each original:
+
+    python repair_data.py --data C:\trading-data
+    python peek.py --data C:\trading-data --compare
+
 ## How to test a strategy safely
 
 1. Record prices only: `python record.py --hours 72`. No orders.
