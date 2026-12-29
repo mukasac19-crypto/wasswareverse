@@ -95,6 +95,9 @@ class Config:
     iq_password: str = ""
     exnova_ssid: str = ""
     olymp_token: str = ""
+    olymp_variant: str = "pair"
+    olymp_url: str = ""
+    olymp_session_init: bool = False
 
     def amount(self, balance: float) -> float:
         lot = self.lot.strip()
@@ -218,6 +221,9 @@ def load(path: str | Path) -> Config:
         iq_password=str(iq.get("password", "")),
         exnova_ssid=str(exnova.get("ssid", "")),
         olymp_token=_olymp_token(olymp),
+        olymp_variant=str(olymp.get("subscribeVariant", "pair") or "pair"),
+        olymp_url=str(olymp.get("url", "") or ""),
+        olymp_session_init=bool(olymp.get("sessionInit", False)),
     )
 
 
