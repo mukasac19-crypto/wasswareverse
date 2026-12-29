@@ -89,10 +89,23 @@ edge. These two tools test new ideas against that handicap without trading.
 
 * MT5 ticks (`mt5.csv.gz`, plus `mt5_NAME.csv.gz` for extra terminals)
 * IQ Option live ticks (`iq_ticks.csv.gz`) and 1-second candles (`iq.csv.gz`), if `IQOption.ssid` is set
+* Exnova live ticks (`exnova_ticks.csv.gz`) and 1-second candles (`exnova.csv.gz`), if `Exnova.ssid` is set
+* Olymp Trade live quotes (`olymp.csv.gz`), if `OlympTrade.accessToken` is set
 * PocketOption quotes and payouts
 
-Replay `--feed mt5_NAME` or `--feed iq` to choose the signal feed.
-`--compare-feeds` runs the baseline on each recorded feed.
+OTC symbols are skipped. Replay `--feed mt5_NAME`, `--feed iq`, `--feed exnova`, or `--feed olymp` to choose the signal feed.
+`--compare-feeds` and `python peek.py --compare` print a side-by-side table: lag vs PocketOption, match, update rate, and replay win rate at 0.45 s on EUR/USD and USD/CHF. They also say whether IQ Option and Exnova look like the same feed.
+
+## How to copy each session value
+
+Do this in your own browser, on your own account. Paste the value only into local `settings.json`. Never commit that file, never paste the value into chat, and never put it in a screenshot.
+
+* **PocketOption:** log in, open DevTools, Application or Storage, Cookies, and copy the demo session or `ci_session` value. Also copy your numeric `uid`.
+* **IQ Option:** log in, open DevTools, Application, Cookies, `iqoption.com`, and copy the `ssid` cookie.
+* **Exnova:** log in at the Exnova site, open DevTools, Application, Cookies, and copy the `ssid` cookie. Exnova uses the same kind of websocket session as IQ Option, on `ws.trade.exnova.com`.
+* **Olymp Trade:** log in, open DevTools, Network, WS, refresh, open the `ws.olymptrade.com` connection, and copy the `access_token` cookie value.
+
+These sessions expire. If recording stops with an auth error, copy a fresh value. Each feed stays off while its field is empty.
 
 ## How to test a strategy safely
 

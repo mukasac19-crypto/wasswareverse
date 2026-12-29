@@ -82,6 +82,8 @@ class Config:
     iq_ssid: str = ""
     iq_email: str = ""
     iq_password: str = ""
+    exnova_ssid: str = ""
+    olymp_token: str = ""
 
     def amount(self, balance: float) -> float:
         lot = self.lot.strip()
@@ -96,6 +98,12 @@ class Config:
 
     def iq_ready(self) -> bool:
         return bool(self.iq_ssid or (self.iq_email and self.iq_password))
+
+    def exnova_ready(self) -> bool:
+        return bool(self.exnova_ssid)
+
+    def olymp_ready(self) -> bool:
+        return bool(self.olymp_token)
 
 
 def _mt5_specs(raw: dict) -> tuple[dict, list[MT5Spec]]:
@@ -154,6 +162,8 @@ def load(path: str | Path) -> Config:
     session = g.get("demoSessionId", "") if is_demo else unquote(g.get("ci_session", ""))
     primary, specs = _mt5_specs(raw)
     iq = raw.get("IQOption") or {}
+    exnova = raw.get("Exnova") or {}
+    olymp = raw.get("OlympTrade") or {}
     allow = feeds.get("pairAllow") or limits.get("pairAllow") or []
     if isinstance(allow, str):
         allow = [s.strip() for s in allow.split(",") if s.strip()]
@@ -195,6 +205,8 @@ def load(path: str | Path) -> Config:
         iq_ssid=str(iq.get("ssid", "")),
         iq_email=str(iq.get("email", "")),
         iq_password=str(iq.get("password", "")),
+        exnova_ssid=str(exnova.get("ssid", "")),
+        olymp_token=str(olymp.get("accessToken", "") or olymp.get("access_token", "")),
     )
 
 

@@ -557,6 +557,8 @@ def compare_feeds(args, cfg, available, delays) -> None:
     if not feeds:
         raise SystemExit("No reference feeds found in the recordings.")
     print("feed comparison: baseline impulses, recorded payouts when present")
+    from pobot.compare import print_side_by_side
+    print_side_by_side(args.data, available, feeds, cfg)
     for feed in feeds:
         args.feed = feed
         cfg.signal_feed = feed

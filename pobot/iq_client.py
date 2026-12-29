@@ -25,6 +25,13 @@ from .config import Config
 log = logging.getLogger("iq")
 
 IQ_URL = "wss://iqoption.com/echo/websocket"
+# Exnova's open-source clients use the same Quadcode websocket path on this host.
+EXNOVA_URL = "wss://ws.trade.exnova.com/echo/websocket"
+
+
+def is_otc(symbol: str) -> bool:
+    text = symbol.upper().replace("-", "_")
+    return text.endswith("_OTC") or "OTC" in text
 
 # Public instrument ids used by the IQ Option candle and quote streams.
 ACTIVE_IDS = {
@@ -51,8 +58,12 @@ def point_for(symbol: str) -> float:
 def symbol_of(active) -> str | None:
     if active is None:
         return None
-    if isinstance(active, str) and active in ACTIVE_IDS:
-        return active
+    if isinstance(active, str):
+        name = active.upper().replace("-", "").replace("/", "")
+        if is_otc(name):
+            return None
+        if name in ACTIVE_IDS:
+            return name
     try:
         return ID_TO_SYMBOL.get(int(active))
     except (TypeError, ValueError):
@@ -88,10 +99,18 @@ def parse_tick(msg: dict) -> tuple[str, float, float] | None:
 
 
 class IQClient:
-    """Reads 1-second candles and live ticks. Starts only when Config.iq_ready()."""
+    """Reads 1-second candles and live ticks. Starts only when an ssid is set.
 
-    def __init__(self, cfg: Config):
+    Exnova reuses this class with its own host and ssid. The subscribe and
+    candle/quote message names match the public IQ Option / Exnova clients.
+    """
+
+    def __init__(self, cfg: Config, url: str = IQ_URL, ssid: str | None = None,
+                 label: str = "IQ Option"):
         self.cfg = cfg
+        self.url = url
+        self.ssid = cfg.iq_ssid if ssid is None else ssid
+        self.label = label
         self.on_candle = lambda symbol, t, open_, high, low, close: None
         self.on_tick = lambda symbol, bid, ask, point: None
         self.ready = asyncio.Event()
@@ -99,14 +118,14 @@ class IQClient:
         self._last_tick: dict[str, tuple[float, float]] = {}
 
     async def run(self) -> None:
-        if not self.cfg.iq_ready():
-            log.info("IQ Option is off (no credentials configured)")
+        if not self.ssid:
+            log.info("%s is off (no ssid configured)", self.label)
             return
         import websockets
 
         while True:
             try:
-                async with websockets.connect(IQ_URL, ssl=_tls_context(), ping_interval=20) as ws:
+                async with websockets.connect(self.url, ssl=_tls_context(), ping_interval=20) as ws:
                     self._ws = ws
                     await self._auth(ws)
                     await self._subscribe(ws)
@@ -114,17 +133,18 @@ class IQClient:
                     async for raw in ws:
                         self._on_message(raw)
             except Exception as exc:
-                log.warning("IQ Option connection lost (%s), reconnecting in 3s", type(exc).__name__)
+                log.warning("%s connection lost (%s), reconnecting in 3s",
+                            self.label, type(exc).__name__)
             self.ready.clear()
             self._ws = None
             await asyncio.sleep(3)
 
     async def _auth(self, ws) -> None:
-        if self.cfg.iq_ssid:
-            await ws.send(json.dumps({"name": "ssid", "msg": self.cfg.iq_ssid}))
+        if self.ssid:
+            await ws.send(json.dumps({"name": "ssid", "msg": self.ssid}))
             return
         raise RuntimeError(
-            "IQ Option needs IQOption.ssid in settings.json. "
+            f"{self.label} needs an ssid in settings.json. "
             "Email/password login is not implemented; copy the ssid from a logged-in browser.")
 
     async def _subscribe(self, ws) -> None:
@@ -146,13 +166,15 @@ class IQClient:
                 "msg": {"name": "quote-generated",
                         "params": {"routingFilters": {"active_id": active}}},
             }))
-        log.info("subscribed to IQ Option 1-second candles and live quotes")
+        log.info("subscribed to %s 1-second candles and live quotes", self.label)
 
     def _emit_tick(self, msg: dict) -> None:
         parsed = parse_tick(msg)
         if not parsed:
             return
         symbol, bid, ask = parsed
+        if is_otc(symbol):
+            return
         if self._last_tick.get(symbol) == (bid, ask):
             return
         self._last_tick[symbol] = (bid, ask)

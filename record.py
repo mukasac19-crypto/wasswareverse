@@ -10,8 +10,13 @@ What gets saved, on this computer's clock:
   mt5.csv.gz / mt5_NAME.csv.gz   MetaTrader 5 ticks, if a terminal is available
   iq_ticks.csv.gz                IQ Option live bid/ask, if IQOption.ssid is set
   iq.csv.gz                      IQ Option 1-second candles, if IQOption.ssid is set
+  exnova_ticks.csv.gz            Exnova live bid/ask, if Exnova.ssid is set
+  exnova.csv.gz                  Exnova 1-second candles, if Exnova.ssid is set
+  olymp.csv.gz                   Olymp Trade live quotes, if OlympTrade.accessToken is set
   po.csv.gz                      PocketOption quotes
   payout.csv.gz                  PocketOption payouts
+
+OTC symbols are skipped. Each extra feed stays off until its own session value is set.
 
 Files go to data/<UTC date>/ ; roughly 50-150 MB per busy day, compressed.
 This script never places orders.
@@ -27,7 +32,8 @@ from pathlib import Path
 
 from pobot import config
 from pobot.feeds import MT5Feed
-from pobot.iq_client import IQClient
+from pobot.iq_client import EXNOVA_URL, IQClient
+from pobot.olymp_client import OlympClient
 from pobot.po_client import POClient
 from pobot.tickstore import TickWriter
 
@@ -67,13 +73,13 @@ async def record(args) -> None:
     feeds: list[MT5Feed] = []
     if _mt5_available():
         feeds = _open_feeds(cfg, feed_symbols)
-    elif cfg.iq_ready():
-        log.warning("MetaTrader 5 is not available here; recording IQ Option and PocketOption only")
+    elif cfg.iq_ready() or cfg.exnova_ready() or cfg.olymp_ready():
+        log.warning("MetaTrader 5 is not available here; recording the configured quote feeds and PocketOption only")
     else:
         raise SystemExit(
             "Nothing to record as a reference feed.\n"
             "On Windows, open MetaTrader 5 and install MetaTrader5.\n"
-            "Or set IQOption.ssid to record IQ Option ticks and candles.")
+            "Or set IQOption.ssid, Exnova.ssid, or OlympTrade.accessToken.")
 
     writer = TickWriter(args.data)
     counts: Counter = Counter()
@@ -92,6 +98,7 @@ async def record(args) -> None:
     client_task = asyncio.create_task(client.run())
 
     iq_task = None
+    extra_tasks = []
     if cfg.iq_ready():
         iq = IQClient(cfg)
 
@@ -110,8 +117,38 @@ async def record(args) -> None:
     elif cfg.volatility_source == "iqoption" or cfg.signal_feed == "iq":
         log.warning("IQ Option is selected but IQOption.ssid is empty; IQ prices will not be recorded")
 
-    log.info("recording %d MT5 feed(s), IQ Option %s, %d PocketOption symbols to %s/",
-             len(feeds), "on" if iq_task else "off", len(cfg.symbols), args.data)
+    if cfg.exnova_ready():
+        exnova = IQClient(cfg, url=EXNOVA_URL, ssid=cfg.exnova_ssid, label="Exnova")
+
+        def on_exnova_candle(symbol, t, open_, high, low, close) -> None:
+            writer.write("exnova", time.time(), symbol, open_, high, low, close, f"{t:.3f}")
+            counts["exnova"] += 1
+
+        def on_exnova_tick(symbol, bid, ask, point) -> None:
+            writer.write("exnova_ticks", time.time(), symbol, bid, ask, point)
+            counts["exnova_ticks"] += 1
+
+        exnova.on_candle = on_exnova_candle
+        exnova.on_tick = on_exnova_tick
+        extra_tasks.append(asyncio.create_task(exnova.run()))
+        log.info("also recording Exnova live ticks and 1-second candles")
+
+    if cfg.olymp_ready():
+        olymp = OlympClient(cfg)
+
+        def on_olymp_tick(symbol, bid, ask, point) -> None:
+            writer.write("olymp", time.time(), symbol, bid, "")
+            counts["olymp"] += 1
+
+        olymp.on_tick = on_olymp_tick
+        extra_tasks.append(asyncio.create_task(olymp.run()))
+        log.info("also recording Olymp Trade live quotes")
+
+    log.info("recording %d MT5 feed(s), IQ %s, Exnova %s, Olymp %s, %d PocketOption symbols to %s/",
+             len(feeds), "on" if iq_task else "off",
+             "on" if cfg.exnova_ready() else "off",
+             "on" if cfg.olymp_ready() else "off",
+             len(cfg.symbols), args.data)
 
     end = time.time() + args.hours * 3600
     last_flush = last_report = last_payout = time.time()
@@ -146,7 +183,9 @@ async def record(args) -> None:
         client_task.cancel()
         if iq_task:
             iq_task.cancel()
-        await asyncio.gather(*[t for t in (client_task, iq_task) if t], return_exceptions=True)
+        for task in extra_tasks:
+            task.cancel()
+        await asyncio.gather(*[t for t in (client_task, iq_task, *extra_tasks) if t], return_exceptions=True)
         writer.close()
         if feeds and not multi:
             feeds[0].stop()
