@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import logging
+import signal
 import time
 from collections import Counter
 from pathlib import Path
@@ -35,7 +37,7 @@ from pobot.feeds import MT5Feed
 from pobot.iq_client import EXNOVA_URL, IQClient
 from pobot.olymp_client import OlympClient
 from pobot.po_client import POClient
-from pobot.tickstore import TickWriter
+from pobot.tickstore import TickWriter, close_open_writers
 
 # Majors that are not traded but are needed to build the crosses (idea B).
 EXTRA_MAJORS = ["EURUSD", "GBPUSD", "AUDUSD", "USDCAD", "USDCHF", "USDJPY"]
@@ -66,6 +68,11 @@ async def record(args) -> None:
         raise SystemExit(
             f"{cfg_path} is missing. Copy settings.example.json to settings.json first.")
     cfg = config.load(cfg_path)
+    data_path = Path(args.data).resolve()
+    if "onedrive" in str(data_path).lower():
+        log.warning(
+            "data folder is inside OneDrive (%s). Pause OneDrive while recording, "
+            "or pass --data with a folder outside OneDrive.", data_path)
     if not cfg.session or not cfg.uid:
         raise SystemExit("Fill in uid and the session value for your own account in settings.json.")
 
@@ -199,10 +206,20 @@ def main() -> None:
     ap.add_argument("--hours", type=float, default=24)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
+    atexit.register(close_open_writers)
+
+    def _stop(signum, frame):
+        close_open_writers()
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _stop)
     try:
         asyncio.run(record(args))
     except KeyboardInterrupt:
-        pass
+        close_open_writers()
+        log.info("recording stopped")
 
 
 if __name__ == "__main__":
