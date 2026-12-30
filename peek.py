@@ -78,6 +78,7 @@ def main() -> None:
     ap.add_argument("--days", nargs="*")
     ap.add_argument("--feed", default="", help="one feed: mt5, mt5_NAME, iq, exnova, or olymp")
     ap.add_argument("--compare", action="store_true", help="print the side-by-side feed table")
+    ap.add_argument("--pairs", default="", help="comma-separated pairs for the side-by-side table")
     ap.add_argument("--settings", default="settings.json")
     args = ap.parse_args()
     days = args.days or list_days(args.data)
@@ -132,7 +133,10 @@ def main() -> None:
     except (OSError, ValueError):
         cfg = None
     if args.compare or not args.feed:
-        print_side_by_side(args.data, days, feeds, cfg)
+        pairs = [p.strip().upper() for p in args.pairs.split(",") if p.strip()] or None
+        if pairs is None and cfg is not None:
+            pairs = list(cfg.symbols)
+        print_side_by_side(args.data, days, feeds, cfg, pairs=pairs)
 
 
 if __name__ == "__main__":

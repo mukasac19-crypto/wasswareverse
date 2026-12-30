@@ -153,46 +153,67 @@ def feed_vs_po(ref, po, symbol, rng) -> dict | None:
     }
 
 
-def replay_focus_rates(root, days, feed, cfg) -> dict[str, dict]:
-    """Baseline replay win rate at 0.45 s, EURUSD and USDCHF only."""
+def replay_focus_rates(root, days, feed, cfg, pairs=None, cache=None) -> dict[str, dict]:
+    """Baseline replay win rate at 0.45 s. Does not change the caller's config."""
     import replay
-    from types import SimpleNamespace
+    from dataclasses import replace
 
-    focus = cfg
-    focus.symbols = [s for s in FOCUS if s in cfg.symbols] or list(FOCUS)
-    args = SimpleNamespace(data=str(root), strategy="baseline", delay=0.45,
-                           one_per_pair=False, feed=feed, payout=0.75)
+    wanted = list(pairs or FOCUS)
+    focus = replace(cfg, symbols=wanted, signal_feed=feed)
     out = {}
-    for symbol in FOCUS:
+    cache = cache if cache is not None else {}
+    for symbol in wanted:
         trades = []
+        one = replace(focus, symbols=[symbol])
         for day_name in days:
-            day = replay.Day(str(root), day_name, feed=feed)
+            key = (day_name, feed)
+            if key not in cache:
+                cache[key] = replay.Day(str(root), day_name, feed=feed)
+            day = cache[key]
             if symbol not in day.mt5 or symbol not in day.po:
                 continue
-            saved = focus.symbols
-            focus.symbols = [symbol]
-            cands = replay.impulse_candidates(day, focus)
-            focus.symbols = saved
+            cands = replay.impulse_candidates(day, one)
             trades.extend(replay.run_rules(day, cands, "baseline", {"expiry": 60},
-                                           0.45, False, cfg=focus, fallback_payout=0.75))
+                                           0.45, False, cfg=one, fallback_payout=0.75))
         out[symbol] = replay.summary(trades, 0.75)
     return out
 
 
-def print_side_by_side(root, days, feeds, cfg=None) -> None:
-    """One table per focus pair: lag vs PocketOption, match, rate, replay win rate."""
+def print_side_by_side(root, days, feeds, cfg=None, pairs=None, replay_wins=True) -> None:
+    """One table per chosen pair: lag vs PocketOption, match, rate, replay win rate."""
     from pobot.tickstore import load_day
 
+    symbols = list(pairs or FOCUS)
     rng = random.Random(1)
+    cache = {}
+    loaded = {}
+    rates = {}
+    if cfg is not None and replay_wins:
+        for feed in feeds:
+            rates[feed] = replay_focus_rates(root, days, feed, cfg, pairs=symbols, cache=cache)
     print("\nside-by-side vs PocketOption (positive lag = PocketOption is later)")
-    for symbol in FOCUS:
+    for symbol in symbols:
+        present = False
+        for day in days:
+            for feed in feeds:
+                key = (day, feed)
+                if key not in loaded:
+                    loaded[key] = load_day(root, day, feed)
+                ref, po = loaded[key]
+                if symbol in ref and symbol in po:
+                    present = True
+        if not present:
+            continue
         print(f"\n{symbol}")
         print(f"{'feed':12s} {'ticks':>8s} {'upd/s':>7s} {'lag ms':>8s} {'p10':>6s} {'p90':>6s} "
               f"{'match':>6s} {'win@0.45s':>10s}")
         for feed in feeds:
             stats = []
             for day in days:
-                ref, po = load_day(root, day, feed)
+                key = (day, feed)
+                if key not in loaded:
+                    loaded[key] = load_day(root, day, feed)
+                ref, po = loaded[key]
                 row = feed_vs_po(ref, po, symbol, rng)
                 if row:
                     stats.append(row)
@@ -207,25 +228,27 @@ def print_side_by_side(root, days, feeds, cfg=None) -> None:
             match = sum(s["match"] for s in stats if not math.isnan(s["match"])) / max(
                 1, sum(1 for s in stats if not math.isnan(s["match"])))
             win = ""
-            if cfg is not None:
-                summary = replay_focus_rates(root, days, feed, cfg).get(symbol) or {}
-                if summary.get("n"):
-                    win = f"{summary['rate']:.1%}/{summary['n']}"
+            summary = (rates.get(feed) or {}).get(symbol) or {}
+            if summary.get("n"):
+                win = f"{summary['rate']:.1%}/{summary['n']}"
             print(f"{feed:12s} {n:8d} {rate:7.2f} {lag:8.0f} {p10:6.0f} {p90:6.0f} "
                   f"{match:6.2f} {win:>10s}")
 
     if "iq" in feeds and "exnova" in feeds:
         print("\nIQ Option vs Exnova (same feed if lag is within 50 ms and match >= 0.95)")
-        for symbol in FOCUS:
+        for symbol in symbols:
             votes = []
             for day in days:
-                left, _ = load_day(root, day, "iq")
-                right, _ = load_day(root, day, "exnova")
+                if (day, "iq") not in loaded:
+                    loaded[(day, "iq")] = load_day(root, day, "iq")
+                if (day, "exnova") not in loaded:
+                    loaded[(day, "exnova")] = load_day(root, day, "exnova")
+                left, _ = loaded[(day, "iq")]
+                right, _ = loaded[(day, "exnova")]
                 row = same_feed(left, right, symbol, rng)
                 if row:
                     votes.append(row)
             if not votes:
-                print(f"  {symbol}: not enough overlapping ticks")
                 continue
             lag = percentile([v["lag"] for v in votes if v["lag"] is not None], 50)
             match = sum(v["match"] for v in votes) / len(votes)
