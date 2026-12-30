@@ -319,6 +319,46 @@ def redact(text: str, token: str = "") -> str:
     return out
 
 
+class _ConnState:
+    def __init__(self, symbols: list[str]):
+        self.symbols = list(symbols)
+        self.requests: dict[str, tuple[str, int]] = {}
+        self.attempts: Counter = Counter()
+        self.rejected: set[tuple[str, int]] = set()
+        self.accepted: set[str] = set()
+        self.gave_up = False
+
+
+async def probe_pair(cfg: Config, pair: str, debug: bool = False, connect=None,
+                     wait_s: float = 8.0) -> str:
+    """Subscribe to one pair on its own connection and return accepted, rejected, or no reply."""
+    symbol = normalize_pair(pair) or pair.upper()
+    client = OlympClient(cfg, debug=debug, connect=connect, symbols=[symbol])
+    client.pairs_per = 1
+    client.stagger_ms = 0
+    client.gap_ms = min(client.gap_ms, 200)
+    task = asyncio.create_task(client.run())
+    deadline = asyncio.get_running_loop().time() + wait_s
+    result = "no reply"
+    try:
+        while asyncio.get_running_loop().time() < deadline:
+            if symbol in client._unavailable:
+                result = "rejected"
+                break
+            if client.pair_ticks[symbol] or symbol in client._accepted:
+                result = "accepted"
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    log.info("Olymp Trade probe %s: %s", symbol, result)
+    return result
+
+
 def decode_frame(raw) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8", "replace")
@@ -327,7 +367,7 @@ def decode_frame(raw) -> str:
 
 class OlympClient:
     def __init__(self, cfg: Config, debug: bool = False, tick_wait_s: float = TICK_WAIT_S,
-                 connect=None):
+                 connect=None, symbols: list[str] | None = None):
         self.cfg = cfg
         self.debug = debug
         self.tick_wait_s = tick_wait_s
@@ -356,11 +396,19 @@ class OlympClient:
         self.on_extra = lambda symbol, value, server_time: None
         self.pair_ticks: Counter = Counter()
         self.extra_events = 0
-        self._requests: dict[str, tuple[str, int]] = {}
-        self._attempts: Counter = Counter()
-        self._rejected: set[tuple[str, int]] = set()
-        self._gave_up_logged = False
-        self._retry_task: asyncio.Task | None = None
+        try:
+            self.pairs_per = max(1, int(getattr(cfg, "olymp_pairs_per", 2) or 2))
+        except (TypeError, ValueError):
+            self.pairs_per = 2
+        try:
+            self.stagger_ms = max(0, int(getattr(cfg, "olymp_stagger_ms", 500) or 0))
+        except (TypeError, ValueError):
+            self.stagger_ms = 500
+        self._isolated: set[str] = set()
+        self._unavailable: set[str] = set()
+        self._accepted: set[str] = set()
+        self.connections_opened = 0
+        self._symbols_override = symbols
 
     async def run(self) -> None:
         token = clean_token(self.cfg.olymp_token)
@@ -368,7 +416,24 @@ class OlympClient:
         if not token:
             log.info("Olymp Trade is off (no access token configured)")
             return
-        symbols = list(dict.fromkeys(["EURUSD", "USDCHF", *self.cfg.symbols]))
+        if self._symbols_override is not None:
+            symbols = list(dict.fromkeys(self._symbols_override))
+        else:
+            symbols = list(dict.fromkeys(["EURUSD", "USDCHF", *self.cfg.symbols]))
+        chunks = [symbols[i:i + self.pairs_per] for i in range(0, len(symbols), self.pairs_per)]
+        log.info("Olymp Trade opening %d connection(s), %d pair(s) each", len(chunks), self.pairs_per)
+        tasks = []
+        for index, chunk in enumerate(chunks):
+            tasks.append(asyncio.create_task(self._run_chunk(token, chunk)))
+            if index + 1 < len(chunks) and self.stagger_ms:
+                await asyncio.sleep(self.stagger_ms / 1000)
+        watch = asyncio.create_task(self._watch_ticks())
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            watch.cancel()
+
+    async def _run_chunk(self, token: str, symbols: list[str]) -> None:
         while True:
             try:
                 await self._session(token, symbols)
@@ -376,28 +441,25 @@ class OlympClient:
                 raise
             except Exception as exc:
                 self._log_connect_error(exc)
-            self.ready.clear()
             await asyncio.sleep(3)
 
     async def _session(self, token: str, symbols: list[str]) -> None:
         headers = connection_headers(token)
         connect = self._connect or self._open
+        state = _ConnState(symbols)
         async with connect(headers) as ws:
+            self.connections_opened += 1
             self._debug_note("connected; cookie and token are not printed")
             if self.session_init:
                 for text in session_init_messages():
                     await self._send(ws, text, debug=False)
                 self._debug_note("sent session-init event 98 list")
-            self._requests.clear()
-            self._attempts.clear()
-            self._rejected.clear()
-            self._gave_up_logged = False
-            reader = asyncio.create_task(self._read(ws))
+            reader = asyncio.create_task(self._read(ws, state))
             sent = 0
             for symbol in symbols:
                 for text, uid, event in subscribe_frames(symbol, self.variant):
-                    self._requests[uid] = (symbol, event)
-                    self._attempts[(symbol, event)] += 1
+                    state.requests[uid] = (symbol, event)
+                    state.attempts[(symbol, event)] += 1
                     await self._send(ws, text, debug=False)
                     sent += 1
                     await self._pause()
@@ -408,44 +470,43 @@ class OlympClient:
             self.ready.set()
             log.info("subscribe sent for Olymp Trade live quotes (%d pairs, variant %s); waiting for ticks",
                      len(symbols), self.variant)
-            watch = asyncio.create_task(self._watch_ticks())
             ping = asyncio.create_task(self._ping(ws))
-            self._retry_task = asyncio.create_task(self._retry_rejected(ws))
+            retry = asyncio.create_task(self._retry_rejected(ws, state, token))
             try:
                 await reader
             finally:
-                watch.cancel()
                 ping.cancel()
-                if self._retry_task:
-                    self._retry_task.cancel()
-                self._log_rejects()
+                retry.cancel()
+                self._log_rejects(state)
                 self._log_summary("connection ended")
 
-    async def _read(self, ws) -> None:
+    async def _read(self, ws, state: "_ConnState") -> None:
         async for raw in ws:
-            self._on_raw(raw)
+            self._on_raw(raw, state)
 
     async def _pause(self) -> None:
         if self.gap_ms:
             await asyncio.sleep(self.gap_ms / 1000)
 
-    async def _retry_rejected(self, ws) -> None:
+    async def _retry_rejected(self, ws, state: "_ConnState", token: str) -> None:
         """Resend rejected pair/event requests, with backoff, at most 3 retries."""
         while True:
             await asyncio.sleep(max(self.gap_ms, 50) / 1000)
-            pending = [item for item in list(self._rejected) if self._attempts[item] <= MAX_SUBSCRIBE_RETRIES]
+            pending = [
+                item for item in list(state.rejected)
+                if state.attempts[item] <= MAX_SUBSCRIBE_RETRIES and item[0] not in self._unavailable
+            ]
             if not pending:
-                if self._rejected and not self._gave_up_logged:
-                    self._log_rejects()
+                self._finish_rejects(state, token)
                 continue
             for pair, event in pending:
-                attempt = self._attempts[(pair, event)]
-                await asyncio.sleep(min(2.0, (self.gap_ms or 200) * attempt / 1000))
+                attempt = state.attempts[(pair, event)]
+                await asyncio.sleep(min(2.0, max(self.gap_ms, 50) * attempt / 1000))
                 text, uid, _event = next(
                     frame for frame in subscribe_frames(pair, self.variant) if frame[2] == event)
-                self._requests[uid] = (pair, event)
-                self._attempts[(pair, event)] += 1
-                self._rejected.discard((pair, event))
+                state.requests[uid] = (pair, event)
+                state.attempts[(pair, event)] += 1
+                state.rejected.discard((pair, event))
                 log.info("Olymp Trade retry %d for %s event %d", attempt, pair, event)
                 await self._send(ws, text, debug=False)
 
@@ -495,7 +556,7 @@ class OlympClient:
             "(%d frames in, events: %s). Re-run with --debug-olymp.",
             self.tick_wait_s, self.frames_in, hist)
 
-    def _on_raw(self, raw) -> None:
+    def _on_raw(self, raw, state: "_ConnState") -> None:
         text = decode_frame(raw)
         self.frames_in += 1
         self._debug_frame("in", text)
@@ -522,7 +583,7 @@ class OlympClient:
                 self.ticks += 1
                 self.pair_ticks[symbol] += 1
             return
-        self._note_events(message)
+        self._note_events(message, state)
 
     def pair_summary(self) -> str:
         if not self.pair_ticks:
@@ -534,7 +595,7 @@ class OlympClient:
             return "none"
         return ", ".join(f"e{k} x{v}" for k, v in sorted(self.event_counts.items(), key=lambda kv: str(kv[0])))
 
-    def _note_events(self, message) -> None:
+    def _note_events(self, message, state: "_ConnState") -> None:
         frames = _frames(message)
         if not frames:
             self._note_unknown("empty", "")
@@ -544,7 +605,7 @@ class OlympClient:
             code = event_code(frame)
             label = "no-event" if code is None else str(code)
             if isinstance(frame, dict):
-                self._handle_reply(frame, code)
+                self._handle_reply(frame, code, state)
             if code == 1:
                 saw_tick_event = True
                 continue
@@ -597,19 +658,21 @@ class OlympClient:
             return
         log.warning("Olymp Trade connection lost (%s), reconnecting in 3s", name)
 
-    def _handle_reply(self, frame: dict, code: int | None) -> None:
+    def _handle_reply(self, frame: dict, code: int | None, state: "_ConnState") -> None:
         uid = str(frame.get("uuid") or "")
-        pair, event = self._requests.get(uid, ("", code or 0))
+        pair, event = state.requests.get(uid, ("", code or 0))
         reject = rejection_text(frame)
         if reject and (code in (12, 280, None) or frame.get("err") or frame.get("error")):
             safe = redact(reject, self._token)
             where = f"{pair} event {event}" if pair else f"event {code}"
             log.warning("Olymp Trade subscribe rejected for %s: %s", where, safe)
             if pair:
-                self._rejected.add((pair, event))
+                state.rejected.add((pair, event))
             return
         if pair and code in (12, 280, 11):
-            self._rejected.discard((pair, event))
+            state.rejected.discard((pair, event))
+            state.accepted.add(pair)
+            self._accepted.add(pair)
 
     def _note_extra(self, frame: dict) -> None:
         rows = frame.get("d") or []
@@ -635,11 +698,33 @@ class OlympClient:
             self.extra_events += 1
             self.on_extra(symbol, value, server_time)
 
-    def _log_rejects(self) -> None:
-        left = sorted({pair for pair, _event in self._rejected if self._attempts[(pair, _event)] > MAX_SUBSCRIBE_RETRIES})
-        if not left or self._gave_up_logged:
+    def _finish_rejects(self, state: "_ConnState", token: str) -> None:
+        exhausted = sorted({
+            pair for pair, event in state.rejected
+            if state.attempts[(pair, event)] > MAX_SUBSCRIBE_RETRIES
+        })
+        if not exhausted:
             return
-        self._gave_up_logged = True
+        if len(state.symbols) == 1:
+            pair = exhausted[0]
+            if pair not in self._unavailable:
+                self._unavailable.add(pair)
+                log.warning("Olymp Trade pair %s is not available on this account", pair)
+            state.rejected.clear()
+            return
+        for pair in exhausted:
+            if pair in self._isolated or pair in self._unavailable:
+                continue
+            self._isolated.add(pair)
+            log.info("Olymp Trade retrying %s on its own connection", pair)
+            asyncio.create_task(self._run_chunk(token, [pair]))
+        state.rejected = {item for item in state.rejected if item[0] not in exhausted}
+
+    def _log_rejects(self, state: "_ConnState") -> None:
+        left = sorted({pair for pair, _event in state.rejected})
+        if not left or state.gave_up:
+            return
+        state.gave_up = True
         log.warning("Olymp Trade still rejected after %d retries: %s", MAX_SUBSCRIBE_RETRIES, ", ".join(left))
 
     def _log_summary(self, why: str) -> None:

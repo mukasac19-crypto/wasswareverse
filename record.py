@@ -3,6 +3,7 @@
     python record.py --hours 24
     python record.py --settings settings.json --data data --hours 72
     python record.py --hours 0.02 --debug-olymp
+    python record.py --olymp-probe AUDCAD --debug-olymp
 
 Use the DEMO settings (settings.json): only prices are needed, and demo prices
 are the same stream. It can run next to a trading bot.
@@ -219,6 +220,18 @@ async def record(args) -> None:
                 "See the Olymp warnings above, or re-run with --debug-olymp.")
 
 
+async def probe_olymp(args) -> None:
+    cfg_path = Path(args.settings)
+    if not cfg_path.exists():
+        raise SystemExit(f"{cfg_path} is missing. Copy settings.example.json to settings.json first.")
+    cfg = config.load(cfg_path)
+    if not cfg.olymp_ready():
+        raise SystemExit("Set OlympTrade.accessToken in settings.json before probing.")
+    from pobot.olymp_client import probe_pair
+    result = await probe_pair(cfg, args.olymp_probe, debug=args.debug_olymp)
+    print(f"Olymp Trade probe {args.olymp_probe}: {result}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--settings", default="settings.json")
@@ -226,6 +239,8 @@ def main() -> None:
     ap.add_argument("--hours", type=float, default=24)
     ap.add_argument("--debug-olymp", action="store_true",
                     help="print the first Olymp Trade frames with tokens redacted")
+    ap.add_argument("--olymp-probe", default="",
+                    help="subscribe to one Olymp Trade pair on its own connection and report the result")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
     atexit.register(close_open_writers)
@@ -238,7 +253,10 @@ def main() -> None:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _stop)
     try:
-        asyncio.run(record(args))
+        if args.olymp_probe:
+            asyncio.run(probe_olymp(args))
+        else:
+            asyncio.run(record(args))
     except KeyboardInterrupt:
         close_open_writers()
         log.info("recording stopped")

@@ -99,6 +99,8 @@ class Config:
     olymp_url: str = ""
     olymp_session_init: bool = False
     olymp_gap_ms: int = 200
+    olymp_pairs_per: int = 2
+    olymp_stagger_ms: int = 500
 
     def amount(self, balance: float) -> float:
         lot = self.lot.strip()
@@ -226,6 +228,8 @@ def load(path: str | Path) -> Config:
         olymp_url=str(olymp.get("url", "") or ""),
         olymp_session_init=bool(olymp.get("sessionInit", False)),
         olymp_gap_ms=int(olymp.get("subscribeGapMs", 200) or 0),
+        olymp_pairs_per=int(olymp.get("pairsPerConnection", 2) or 2),
+        olymp_stagger_ms=int(olymp.get("connectionStaggerMs", 500) or 0),
     )
 
 
