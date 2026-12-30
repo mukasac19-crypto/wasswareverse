@@ -51,7 +51,7 @@ def _cfg(token=TOKEN, variant="pair"):
     return SimpleNamespace(
         olymp_token=token, symbols=["EURUSD", "USDCHF"],
         olymp_variant=variant, olymp_url="", olymp_session_init=False,
-        olymp_gap_ms=0)
+        olymp_gap_ms=0, olymp_pairs_per=2, olymp_stagger_ms=0)
 
 
 class OlympParseTests(unittest.TestCase):
@@ -246,6 +246,64 @@ class OlympClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.unknown_events["11"], 0)
         self.assertEqual(client.unknown_events["283"], 0)
         self.assertIn("EURUSD 1", "\n".join(captured.output))
+
+    async def test_pairs_are_split_across_connections(self):
+        opened = []
+
+        def connect(headers):
+            ws = FakeWS([])
+            opened.append(ws)
+            return FakeConn(ws)
+
+        cfg = _cfg()
+        cfg.symbols = ["EURUSD", "USDCHF", "AUDCAD", "EURGBP"]
+        client = OlympClient(cfg, tick_wait_s=1, connect=connect)
+        task = asyncio.create_task(client.run())
+        await asyncio.sleep(0.15)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(len(opened), 2)
+        pairs = []
+        for ws in opened:
+            sent = [json.loads(text)[0] for text in ws.sent if json.loads(text)[0].get("e") == 12]
+            pairs.append([frame["d"][0]["pair"] for frame in sent])
+        self.assertEqual(pairs[0], ["EURUSD", "USDCHF"])
+        self.assertEqual(pairs[1], ["AUDCAD", "EURGBP"])
+
+    async def test_pair_rejected_alone_is_marked_unavailable(self):
+        class RejectWS:
+            def __init__(self):
+                self.sent = []
+                self.queue = asyncio.Queue()
+
+            async def send(self, text):
+                self.sent.append(text)
+                frame = json.loads(text)[0]
+                if frame.get("e") in (12, 280):
+                    await self.queue.put(json.dumps([{
+                        "e": frame["e"], "t": 3, "uuid": frame["uuid"],
+                        "err": [{"mess": "Invalid request", "code": "invalid_request"}],
+                    }]))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await self.queue.get()
+
+        ws = RejectWS()
+        client = OlympClient(_cfg(), tick_wait_s=2, connect=lambda headers: FakeConn(ws),
+                             symbols=["AUDCAD"])
+        client.pairs_per = 1
+        with self.assertLogs("olymp", level="INFO") as captured:
+            task = asyncio.create_task(client.run())
+            await asyncio.sleep(1.5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIn("AUDCAD", client._unavailable)
+        self.assertIn("not available on this account", "\n".join(captured.output))
 
     async def test_binary_tick_frame_is_decoded(self):
         tick = json.dumps([{"e": 1, "d": [{"p": "USDCHF", "q": 0.9, "t": T0}]}]).encode()

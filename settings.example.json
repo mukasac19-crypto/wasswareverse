@@ -83,6 +83,8 @@
     "subscribeVariant": "pair",
     "sessionInit": false,
     "subscribeGapMs": 200,
+    "pairsPerConnection": 2,
+    "connectionStaggerMs": 500,
     "url": ""
   }
 }
