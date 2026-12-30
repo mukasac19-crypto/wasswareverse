@@ -75,7 +75,11 @@ edge. These two tools test new ideas against that handicap without trading.
     python replay.py --strategy cross --grid --train DAY1 DAY2 --test DAY3
     python replay.py --walk-forward --train-span 2 --test-span 1
     python replay.py --compare-feeds --delay 0.45
+    python replay.py --data C:\trading-data --compare-feeds --delay 0.45 --sweep-delays
+    python replay.py --data C:\trading-data --compare-feeds --pairs EURGBP,EURUSD --delay 0.45
+    python replay.py --data C:\trading-data --compare-feeds --volatility iqoption --delay 0.45
     python peek.py                       # lag of every recorded feed vs PocketOption
+    python peek.py --data C:\trading-data --compare --pairs EURGBP,EURUSD
     python summary.py                    # trades.csv and recordings
 
 * `fade` (idea A): after an unusually large jump, bet it partly reverses.
@@ -94,7 +98,7 @@ edge. These two tools test new ideas against that handicap without trading.
 * PocketOption quotes and payouts
 
 OTC symbols are skipped. Replay `--feed mt5_NAME`, `--feed iq`, `--feed exnova`, or `--feed olymp` to choose the signal feed.
-`--compare-feeds` and `python peek.py --compare` print a side-by-side table: lag vs PocketOption, match, update rate, and replay win rate at 0.45 s on EUR/USD and USD/CHF. They also say whether IQ Option and Exnova look like the same feed.
+`--compare-feeds` replays every configured pair on every recorded feed and prints trades, win rate, Wilson 95% range, and profit at 0.45 s. `--sweep-delays` adds the best of 0.016, 0.45, 0.75 and 1.0 s. A row is marked only when the win rate is above 58% and the 95% low end is above 50%. The best of many pair and feed rows can be chance, so confirm it on unseen data, for example a later day. `--pairs` limits the pairs. `--volatility iqoption` or `--volatility mt5` overrides the volatility source for that replay. `python peek.py --compare` prints the lag table for the configured pairs, or for `--pairs`. Both also say whether IQ Option and Exnova look like the same feed.
 
 ## How to copy each session value
 

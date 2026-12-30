@@ -35,7 +35,7 @@ import itertools
 import math
 import statistics
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pobot import config
 from pobot.filters import skip_reason, usd_move
@@ -474,6 +474,10 @@ def main() -> None:
     ap.add_argument("--feed", default="", help="signal feed file: mt5, mt5_NAME, iq, or iq_candles")
     ap.add_argument("--compare-feeds", action="store_true",
                     help="replay baseline on every recorded feed and print a side-by-side table")
+    ap.add_argument("--pairs", default="",
+                    help="comma-separated pairs to score, e.g. EURGBP,EURUSD")
+    ap.add_argument("--volatility", choices=("mt5", "iqoption"), default="",
+                    help="override Feeds.volatility for this replay")
     ap.add_argument("--strategy", choices=("baseline", "fade", "cross", "streak", "combo"), default="baseline")
     ap.add_argument("--days", nargs="*", help="days to use (default: all recorded days)")
     ap.add_argument("--train", nargs="*", help="days to tune on (with --grid)")
@@ -500,7 +504,11 @@ def main() -> None:
 
     cfg = config.load_or_example(args.settings)
     if args.feed:
-        cfg.signal_feed = args.feed
+        cfg = replace(cfg, signal_feed=args.feed)
+    if args.pairs:
+        cfg = replace(cfg, symbols=[p.strip().upper() for p in args.pairs.split(",") if p.strip()])
+    if args.volatility:
+        cfg = replace(cfg, volatility_source=args.volatility)
     available = list_days(args.data)
     if not available:
         raise SystemExit(f"No recordings found in {args.data}/. Run record.py first.")
@@ -509,7 +517,7 @@ def main() -> None:
         walk_forward(args, cfg, available, delays)
         return
     if args.compare_feeds:
-        compare_feeds(args, cfg, available, delays)
+        compare_feeds(args, cfg, args.days or available, delays)
         return
     for delay in delays:
         args.delay = delay
@@ -548,7 +556,7 @@ def run_once(args, cfg, available) -> None:
 
 
 def compare_feeds(args, cfg, available, delays) -> None:
-    """Score every recorded signal feed with the same delay and payout rules."""
+    """Score every recorded signal feed and every chosen pair."""
     feeds = []
     for day in available:
         for name in list_feeds(args.data, day):
@@ -556,16 +564,53 @@ def compare_feeds(args, cfg, available, delays) -> None:
                 feeds.append(name)
     if not feeds:
         raise SystemExit("No reference feeds found in the recordings.")
-    print("feed comparison: baseline impulses, recorded payouts when present")
+    pairs = list(cfg.symbols)
+    print("feed comparison: baseline impulses, recorded payouts when present, fallback "
+          f"{args.payout:.2f}")
+    print("A high win rate on the best of many pair and feed rows can be chance. "
+          "Confirm it on unseen data, for example a later day.")
     from pobot.compare import print_side_by_side
-    print_side_by_side(args.data, available, feeds, cfg)
+    print_side_by_side(args.data, available, feeds, cfg, pairs=pairs, replay_wins=False)
+    cache = {}
+    candidates = {}
+    print(f"\n{'feed':8s} {'pair':8s} {'delay':>6s} {'trades':>7s} {'win':>7s} "
+          f"{'95% CI':>15s} {'profit':>8s} {'best':>8s}  mark")
     for feed in feeds:
-        args.feed = feed
-        cfg.signal_feed = feed
-        for delay in delays:
-            args.delay = delay
-            print(f"\n=== feed {feed}, delay {delay * 1000:.0f} ms ===")
-            run_once(args, cfg, available)
+        one_feed = replace(cfg, signal_feed=feed)
+        for pair in pairs:
+            scored = []
+            missing = True
+            for delay in delays:
+                trades = []
+                for day_name in available:
+                    key = (day_name, feed)
+                    if key not in cache:
+                        cache[key] = Day(args.data, day_name, feed=feed)
+                    day = cache[key]
+                    if pair not in day.mt5 or pair not in day.po:
+                        continue
+                    missing = False
+                    cand_key = (day_name, feed, pair, one_feed.volatility_source)
+                    if cand_key not in candidates:
+                        candidates[cand_key] = impulse_candidates(day, replace(one_feed, symbols=[pair]))
+                    trades.extend(run_rules(day, candidates[cand_key], "baseline", {"expiry": 60},
+                                            delay, False, cfg=one_feed, fallback_payout=args.payout))
+                scored.append((delay, trades, summary(trades, args.payout)))
+            if missing:
+                print(f"{feed:8s} {pair:8s} {'—':>6s} {'0':>7s}  not recorded on this feed")
+                continue
+            primary = next((row for row in scored if abs(row[0] - 0.45) < 1e-9), scored[0])
+            best = max(scored, key=lambda row: (row[2]["rate"], row[2]["per100"], -row[0]))
+            delay, _trades, s = primary
+            profit = s["per100"] * s["n"] / 100
+            mark = ""
+            if s["rate"] > 0.58 and s["lo"] > 0.50:
+                mark = "above 58%, CI low > 50%"
+            best_txt = ""
+            if args.sweep_delays:
+                best_txt = f"{best[0] * 1000:.0f}ms"
+            print(f"{feed:8s} {pair:8s} {delay * 1000:5.0f}ms {s['n']:7d} {s['rate']:7.1%} "
+                  f"{s['lo']:6.1%}-{s['hi']:6.1%} {profit:8.2f} {best_txt:>8s}  {mark}")
 
 
 def walk_forward(args, cfg, available, delays) -> None:
