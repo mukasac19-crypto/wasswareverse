@@ -132,6 +132,25 @@ def slice_series(times, prices, start, end):
     return times[i:j], prices[i:j]
 
 
+def has_overlap(ref_cols, po_cols, min_samples: int = 30) -> bool:
+    """True when the feed and PocketOption share a moving price window."""
+    if not ref_cols or not po_cols:
+        return False
+    ref_t, po_t, po_p = ref_cols[0], po_cols[0], po_cols[1]
+    if len(ref_t) < min_samples or len(po_t) < min_samples:
+        return False
+    start = max(ref_t[0], po_t[0])
+    end = min(ref_t[-1], po_t[-1])
+    if end - start < 30:
+        return False
+    i = bisect_right(po_t, start)
+    j = bisect_right(po_t, end)
+    if j - i < min_samples:
+        return False
+    window = po_p[i:j]
+    return max(window) > min(window)
+
+
 def feed_vs_po(ref, po, symbol, rng) -> dict | None:
     if symbol not in ref or symbol not in po:
         return None

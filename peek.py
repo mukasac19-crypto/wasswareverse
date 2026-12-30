@@ -19,7 +19,7 @@ import math
 import random
 from bisect import bisect_right
 
-from pobot.compare import print_side_by_side
+from pobot.compare import has_overlap, print_side_by_side
 from pobot.tickstore import list_days, list_feeds, load_day
 from pobot import config
 
@@ -106,10 +106,13 @@ def main() -> None:
                 if n_mt < 100 or len(pt) < 100:
                     print(line + "  (not enough data)")
                     continue
+                if not has_overlap(ref[sym], po[sym]):
+                    print(line + "  (no PocketOption overlap)")
+                    continue
                 curve = lag_curve(ref[sym], po[sym], rng)
                 good = {k: v for k, v in curve.items() if not math.isnan(v)}
                 if not good:
-                    print(line + "  (no overlap)")
+                    print(line + "  (no PocketOption overlap)")
                     continue
                 best = max(good, key=good.get)
                 c0, c450 = good.get(0, float("nan")), good.get(450, float("nan"))
