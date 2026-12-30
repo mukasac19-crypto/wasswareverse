@@ -82,6 +82,7 @@
     "accessToken": "",
     "subscribeVariant": "pair",
     "sessionInit": false,
+    "subscribeGapMs": 200,
     "url": ""
   }
 }

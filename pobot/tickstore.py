@@ -9,6 +9,7 @@ Layout (one folder per UTC day):
     data/2026-11-20/exnova_ticks.csv.gz  receive_time,symbol,bid,ask,point
     data/2026-11-20/exnova.csv.gz      receive_time,symbol,open,high,low,close,candle_time
     data/2026-11-20/olymp.csv.gz       receive_time,symbol,price,server_time
+    data/2026-11-20/olymp_extra.csv.gz receive_time,symbol,value,server_time
     data/2026-11-20/po.csv.gz          receive_time,symbol,price,server_time
     data/2026-11-20/payout.csv.gz      receive_time,symbol,payout_percent
 

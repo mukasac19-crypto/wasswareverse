@@ -151,6 +151,12 @@ async def record(args) -> None:
             counts["olymp"] += 1
 
         olymp.on_tick = on_olymp_tick
+
+        def on_olymp_extra(symbol, value, server_time) -> None:
+            stamp = "" if server_time is None else f"{server_time:.3f}"
+            writer.write("olymp_extra", time.time(), symbol, value, stamp)
+
+        olymp.on_extra = on_olymp_extra
         extra_tasks.append(asyncio.create_task(olymp.run()))
         log.info("also recording Olymp Trade live quotes")
         if args.debug_olymp:
@@ -189,6 +195,8 @@ async def record(args) -> None:
                 last_flush = now
             if now - last_report >= 600:
                 log.info("so far: %s", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+                if olymp is not None:
+                    log.info("olymp ticks by pair: %s", olymp.pair_summary())
                 last_report = now
             await asyncio.sleep(0.002)
     finally:
@@ -202,6 +210,8 @@ async def record(args) -> None:
         if feeds and not multi:
             feeds[0].stop()
         log.info("stopped: %s", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        if olymp is not None:
+            log.info("olymp ticks by pair: %s", olymp.pair_summary())
         if olymp is not None and counts["olymp"] == 0:
             log.warning(
                 "Olymp Trade saved 0 rows. %s",

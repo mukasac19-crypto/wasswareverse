@@ -58,8 +58,9 @@ DEBUG_CHARS = 400
 SUBSCRIBE_VARIANTS = ("pair", "pairs", "pair-source", "pair-size")
 
 # Events this recorder understands. Anything else is counted and logged once.
-KNOWN_EVENTS = {1, 12, 90, 280}
-REJECT_KEYS = ("error", "err", "message", "msg", "reason", "status", "code")
+KNOWN_EVENTS = {1, 11, 12, 90, 280, 283}
+REJECT_KEYS = ("error", "err", "message", "mess", "msg", "reason", "status", "code")
+MAX_SUBSCRIBE_RETRIES = 3
 
 _AUTH_WORDS = re.compile(
     r"(unauthori[sz]ed|not[\s_-]?auth|auth(?:entication)?[\s_-]?fail|"
@@ -117,13 +118,19 @@ def subscribe_payload(pair: str, variant: str = "pair"):
     return [{"pair": pair}]
 
 
+def subscribe_frames(pair: str, variant: str = "pair") -> list[tuple[str, str, int]]:
+    """Return (frame, uuid, event) for the two subscribe requests of one pair."""
+    payload = subscribe_payload(pair, variant)
+    frames = []
+    for event in (12, 280):
+        uid = request_id()
+        frames.append((format_request(event, payload, uid), uid, event))
+    return frames
+
+
 def subscribe_messages(pair: str, variant: str = "pair") -> list[str]:
     """The two subscribe frames public clients send for one live pair."""
-    payload = subscribe_payload(pair, variant)
-    return [
-        format_request(12, payload, request_id()),
-        format_request(280, payload, request_id()),
-    ]
+    return [text for text, _uid, _event in subscribe_frames(pair, variant)]
 
 
 def session_init_messages() -> list[str]:
@@ -158,9 +165,7 @@ def rejection_text(frame: dict) -> str | None:
         if key not in frame:
             continue
         value = frame.get(key)
-        if value in (None, "", 0, "0", False, "ok", "OK", "success"):
-            continue
-        found.append(f"{key}={value}")
+        found.extend(_reject_bits(key, value))
     rows = frame.get("d")
     if isinstance(rows, dict):
         rows = [rows]
@@ -169,15 +174,33 @@ def rejection_text(frame: dict) -> str | None:
             if not isinstance(row, dict):
                 continue
             for key in REJECT_KEYS:
-                if key not in row:
-                    continue
-                value = row.get(key)
-                if value in (None, "", 0, "0", False, "ok", "OK", "success"):
-                    continue
-                found.append(f"{key}={value}")
+                if key in row:
+                    found.extend(_reject_bits(key, row.get(key)))
     if not found:
         return None
     return "; ".join(found)
+
+
+def _reject_bits(key: str, value) -> list[str]:
+    if value in (None, "", 0, "0", False, "ok", "OK", "success"):
+        return []
+    if isinstance(value, list):
+        bits = []
+        for item in value:
+            if isinstance(item, dict):
+                for nested in REJECT_KEYS:
+                    if nested in item:
+                        bits.extend(_reject_bits(nested, item.get(nested)))
+            elif item not in (None, ""):
+                bits.append(f"{key}={item}")
+        return bits
+    if isinstance(value, dict):
+        bits = []
+        for nested in REJECT_KEYS:
+            if nested in value:
+                bits.extend(_reject_bits(nested, value.get(nested)))
+        return bits
+    return [f"{key}={value}"]
 
 
 def ping_message() -> str:
@@ -326,6 +349,18 @@ class OlympClient:
         variant = str(getattr(cfg, "olymp_variant", "pair") or "pair")
         self.variant = variant if variant in SUBSCRIBE_VARIANTS else "pair"
         self.session_init = bool(getattr(cfg, "olymp_session_init", False))
+        try:
+            self.gap_ms = max(0, int(getattr(cfg, "olymp_gap_ms", 200) or 0))
+        except (TypeError, ValueError):
+            self.gap_ms = 200
+        self.on_extra = lambda symbol, value, server_time: None
+        self.pair_ticks: Counter = Counter()
+        self.extra_events = 0
+        self._requests: dict[str, tuple[str, int]] = {}
+        self._attempts: Counter = Counter()
+        self._rejected: set[tuple[str, int]] = set()
+        self._gave_up_logged = False
+        self._retry_task: asyncio.Task | None = None
 
     async def run(self) -> None:
         token = clean_token(self.cfg.olymp_token)
@@ -353,26 +388,66 @@ class OlympClient:
                 for text in session_init_messages():
                     await self._send(ws, text, debug=False)
                 self._debug_note("sent session-init event 98 list")
+            self._requests.clear()
+            self._attempts.clear()
+            self._rejected.clear()
+            self._gave_up_logged = False
+            reader = asyncio.create_task(self._read(ws))
             sent = 0
             for symbol in symbols:
-                for text in subscribe_messages(symbol, self.variant):
+                for text, uid, event in subscribe_frames(symbol, self.variant):
+                    self._requests[uid] = (symbol, event)
+                    self._attempts[(symbol, event)] += 1
                     await self._send(ws, text, debug=False)
                     sent += 1
+                    await self._pause()
             await self._send(ws, ping_message(), debug=False)
             self._debug_note(
-                f"sent {sent} subscribe frames for {len(symbols)} pairs, variant {self.variant}, plus ping")
+                f"sent {sent} subscribe frames for {len(symbols)} pairs, variant {self.variant}, "
+                f"gap {self.gap_ms} ms, plus ping")
             self.ready.set()
             log.info("subscribe sent for Olymp Trade live quotes (%d pairs, variant %s); waiting for ticks",
                      len(symbols), self.variant)
             watch = asyncio.create_task(self._watch_ticks())
             ping = asyncio.create_task(self._ping(ws))
+            self._retry_task = asyncio.create_task(self._retry_rejected(ws))
             try:
-                async for raw in ws:
-                    self._on_raw(raw)
+                await reader
             finally:
                 watch.cancel()
                 ping.cancel()
+                if self._retry_task:
+                    self._retry_task.cancel()
+                self._log_rejects()
                 self._log_summary("connection ended")
+
+    async def _read(self, ws) -> None:
+        async for raw in ws:
+            self._on_raw(raw)
+
+    async def _pause(self) -> None:
+        if self.gap_ms:
+            await asyncio.sleep(self.gap_ms / 1000)
+
+    async def _retry_rejected(self, ws) -> None:
+        """Resend rejected pair/event requests, with backoff, at most 3 retries."""
+        while True:
+            await asyncio.sleep(max(self.gap_ms, 50) / 1000)
+            pending = [item for item in list(self._rejected) if self._attempts[item] <= MAX_SUBSCRIBE_RETRIES]
+            if not pending:
+                if self._rejected and not self._gave_up_logged:
+                    self._log_rejects()
+                continue
+            for pair, event in pending:
+                attempt = self._attempts[(pair, event)]
+                await asyncio.sleep(min(2.0, (self.gap_ms or 200) * attempt / 1000))
+                text, uid, _event = next(
+                    frame for frame in subscribe_frames(pair, self.variant) if frame[2] == event)
+                self._requests[uid] = (pair, event)
+                self._attempts[(pair, event)] += 1
+                self._rejected.discard((pair, event))
+                log.info("Olymp Trade retry %d for %s event %d", attempt, pair, event)
+                await self._send(ws, text, debug=False)
 
     def _open(self, headers: dict[str, str]):
         import websockets
@@ -398,6 +473,7 @@ class OlympClient:
 
     async def _watch_ticks(self) -> None:
         await asyncio.sleep(self.tick_wait_s)
+        log.info("Olymp Trade ticks by pair after %.0f s: %s", self.tick_wait_s, self.pair_summary())
         if self.ticks or self._warned_no_ticks:
             return
         self._warned_no_ticks = True
@@ -444,8 +520,14 @@ class OlympClient:
                 point = point_for(symbol)
                 self.on_tick(symbol, price, price, point)
                 self.ticks += 1
+                self.pair_ticks[symbol] += 1
             return
         self._note_events(message)
+
+    def pair_summary(self) -> str:
+        if not self.pair_ticks:
+            return "none"
+        return ", ".join(f"{pair} {n}" for pair, n in sorted(self.pair_ticks.items()))
 
     def _histogram(self) -> str:
         if not self.event_counts:
@@ -462,14 +544,12 @@ class OlympClient:
             code = event_code(frame)
             label = "no-event" if code is None else str(code)
             if isinstance(frame, dict):
-                reject = rejection_text(frame)
-                if reject and code in (12, 280, None):
-                    safe = redact(reject, self._token)
-                    if safe not in self._seen_reject:
-                        self._seen_reject.add(safe)
-                        log.warning("Olymp Trade subscribe reply rejected or reported an error: %s", safe)
+                self._handle_reply(frame, code)
             if code == 1:
                 saw_tick_event = True
+                continue
+            if code == 283:
+                self._note_extra(frame)
                 continue
             if code in KNOWN_EVENTS or code is None and not isinstance(frame, dict):
                 continue
@@ -517,6 +597,52 @@ class OlympClient:
             return
         log.warning("Olymp Trade connection lost (%s), reconnecting in 3s", name)
 
+    def _handle_reply(self, frame: dict, code: int | None) -> None:
+        uid = str(frame.get("uuid") or "")
+        pair, event = self._requests.get(uid, ("", code or 0))
+        reject = rejection_text(frame)
+        if reject and (code in (12, 280, None) or frame.get("err") or frame.get("error")):
+            safe = redact(reject, self._token)
+            where = f"{pair} event {event}" if pair else f"event {code}"
+            log.warning("Olymp Trade subscribe rejected for %s: %s", where, safe)
+            if pair:
+                self._rejected.add((pair, event))
+            return
+        if pair and code in (12, 280, 11):
+            self._rejected.discard((pair, event))
+
+    def _note_extra(self, frame: dict) -> None:
+        rows = frame.get("d") or []
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = normalize_pair(row.get("p") or row.get("pair") or "")
+            if not symbol:
+                continue
+            try:
+                value = float(row.get("v"))
+            except (TypeError, ValueError):
+                continue
+            stamp = row.get("t")
+            try:
+                server_time = float(stamp) if stamp is not None else None
+            except (TypeError, ValueError):
+                server_time = None
+            self.extra_events += 1
+            self.on_extra(symbol, value, server_time)
+
+    def _log_rejects(self) -> None:
+        left = sorted({pair for pair, _event in self._rejected if self._attempts[(pair, _event)] > MAX_SUBSCRIBE_RETRIES})
+        if not left or self._gave_up_logged:
+            return
+        self._gave_up_logged = True
+        log.warning("Olymp Trade still rejected after %d retries: %s", MAX_SUBSCRIBE_RETRIES, ", ".join(left))
+
     def _log_summary(self, why: str) -> None:
-        log.info("Olymp Trade %s: ticks %d, frames in %d, out %d, events %s",
-                 why, self.ticks, self.frames_in, self.frames_out, self._histogram())
+        log.info("Olymp Trade %s: ticks %d, frames in %d, out %d, events %s, pairs %s, extra %d",
+                 why, self.ticks, self.frames_in, self.frames_out, self._histogram(),
+                 self.pair_summary(), self.extra_events)
