@@ -61,6 +61,45 @@ def request_key(value) -> str:
     return "" if value is None else str(value)
 
 
+def normalize_po_symbol(name) -> str:
+    """EUR/AUD, eur-aud and EURAUD all mean the same live pair."""
+    text = "" if name is None else str(name).strip().upper()
+    return text.replace("/", "").replace("-", "").replace(" ", "")
+
+
+def is_otc_symbol(name) -> bool:
+    text = normalize_po_symbol(name)
+    return text.endswith("_OTC") or text.endswith("OTC")
+
+
+def live_catalog(assets) -> dict[str, tuple[str, int]]:
+    """Map a normalized live symbol to the server's exact name and asset id.
+
+    OTC rows are ignored. If the same live name appears twice, the first id wins
+    and the caller can see the clash by comparing ids.
+    """
+    out: dict[str, tuple[str, int]] = {}
+    for asset in assets or []:
+        try:
+            asset_id, symbol = int(asset[0]), str(asset[1])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if is_otc_symbol(symbol):
+            continue
+        key = normalize_po_symbol(symbol)
+        if key and key not in out:
+            out[key] = (symbol, asset_id)
+    return out
+
+
+def resolve_po_symbol(wanted: str, catalog: dict[str, tuple[str, int]]) -> tuple[str, int] | None:
+    """Return the live catalog name and id for a configured pair, or None."""
+    key = normalize_po_symbol(wanted)
+    if key.endswith("_OTC"):
+        return None
+    return catalog.get(key)
+
+
 class POClient:
     def __init__(self, cfg: Config, log_frames: bool = False):
         self.cfg = cfg
@@ -75,9 +114,15 @@ class POClient:
         self.on_fail = lambda data: None                # reply to a rejected order
         self.on_close = lambda deal_id, profit: None
         self.last_price_time: dict[str, float] = {}
+        self.asset_ids: dict[str, int] = {}
         self._ws = None
         self._pending_event: str | None = None
         self._next_id = 0
+        self._catalog: dict[str, tuple[str, int]] = {}
+        self._id_to_symbol: dict[int, str] = {}
+        self._stream_to_wanted: dict[str, str] = {}
+        self._subscribed: set[str] = set()
+        self._authed = False
 
     async def run(self) -> None:
         import websockets
@@ -107,6 +152,8 @@ class POClient:
                     keepalive.cancel()
             self.ready.clear()
             self._ws = None
+            self._subscribed.clear()
+            self._authed = False
             await asyncio.sleep(3)
 
     async def _keepalive(self) -> None:
@@ -156,17 +203,19 @@ class POClient:
             raise AuthError("PocketOption rejected the session. Check uid and session in settings.json.")
         if event == "successauth":
             log.info("authenticated (%s)", "demo" if self.cfg.is_demo else "REAL")
+            self._authed = True
             # Price stream. Not used for trading decisions, only to measure how far
             # PocketOption's quote lags behind the feed.
-            for sym in self.cfg.symbols:
-                await self._emit("changeSymbol", {"asset": sym, "period": 1})
-                await self._emit("subfor", sym)
+            await self._subscribe_symbols()
             self.ready.set()
         elif event == "updateStream":
             now = time.time()
             for item in data or []:
                 try:
-                    symbol, price = item[0], float(item[2])
+                    symbol = self._wanted_symbol(item[0])
+                    price = float(item[2])
+                    if not symbol or is_otc_symbol(symbol):
+                        continue
                     self.last_price_time[symbol] = now
                     self.on_price(symbol, price)
                     if self.on_raw_price:
@@ -177,12 +226,19 @@ class POClient:
             if int(data.get("isDemo", 0)) == (1 if self.cfg.is_demo else 0):
                 self.balance = float(data["balance"])
         elif event == "updateAssets":
+            self._catalog = live_catalog(data)
+            self._id_to_symbol = {asset_id: name for name, asset_id in self._catalog.values()}
             for asset in data or []:
                 try:
-                    self.payouts[asset[1]] = float(asset[5])
-                    self.enabled[asset[1]] = bool(asset[14])
+                    symbol = self._wanted_symbol(asset[1]) or str(asset[1])
+                    self.payouts[symbol] = float(asset[5])
+                    self.enabled[symbol] = bool(asset[14])
+                    self.payouts[str(asset[1])] = float(asset[5])
+                    self.enabled[str(asset[1])] = bool(asset[14])
                 except (IndexError, TypeError, ValueError):
                     continue
+            if self._authed:
+                await self._subscribe_symbols()
         elif event == "successopenOrder":
             self.on_open(data or {})
         elif event == "failopenOrder":
@@ -193,11 +249,68 @@ class POClient:
             for deal in (data or {}).get("deals", []):
                 self.on_close(deal.get("id"), float(deal.get("profit", 0)))
 
+    def _wanted_symbol(self, raw) -> str | None:
+        """Turn a stream or catalog name, or a numeric asset id, into the configured pair."""
+        if raw is None:
+            return None
+        text = str(raw)
+        if text in self._stream_to_wanted:
+            return self._stream_to_wanted[text]
+        try:
+            asset_id = int(raw)
+        except (TypeError, ValueError):
+            asset_id = None
+        if asset_id is not None and asset_id in self._id_to_symbol:
+            text = self._id_to_symbol[asset_id]
+            if text in self._stream_to_wanted:
+                return self._stream_to_wanted[text]
+        key = normalize_po_symbol(text)
+        for wanted in self.cfg.symbols:
+            if normalize_po_symbol(wanted) == key:
+                return wanted
+        return text
+
+    async def _subscribe_symbols(self) -> None:
+        """Subscribe each configured pair to the live catalog asset, once per asset id."""
+        claimed: dict[int, str] = {}
+        for wanted in self.cfg.symbols:
+            resolved = resolve_po_symbol(wanted, self._catalog) if self._catalog else (wanted, None)
+            if self._catalog and resolved is None:
+                log.warning("%s is not a live PocketOption asset on this account; not subscribed", wanted)
+                continue
+            asset, asset_id = resolved
+            if asset_id is not None and asset_id in claimed and claimed[asset_id] != wanted:
+                log.warning("%s and %s both map to PocketOption asset %s (id %s); skipping %s",
+                            claimed[asset_id], wanted, asset, asset_id, wanted)
+                continue
+            if asset_id is not None:
+                claimed[asset_id] = wanted
+                self.asset_ids[wanted] = asset_id
+            self._stream_to_wanted[asset] = wanted
+            self._stream_to_wanted[wanted] = wanted
+            self._stream_to_wanted[normalize_po_symbol(asset)] = wanted
+            if asset_id is not None:
+                self._stream_to_wanted[str(asset_id)] = wanted
+            if asset in self._subscribed:
+                continue
+            # subscribeSymbol starts the price stream. changeSymbol and subfor match
+            # the chart subscription the site itself sends.
+            await self._emit("subscribeSymbol", asset)
+            await self._emit("changeSymbol", {"asset": asset, "period": 1})
+            await self._emit("subfor", asset)
+            self._subscribed.add(asset)
+            if asset != wanted:
+                log.info("%s subscribed as PocketOption asset %s", wanted, asset)
+
     async def open_order(self, symbol: str, amount: float, action: str, duration: int) -> str:
         self._next_id += 1
         request_id = str(self._next_id)
+        asset = symbol
+        resolved = resolve_po_symbol(symbol, self._catalog) if self._catalog else None
+        if resolved:
+            asset = resolved[0]
         await self._emit("openOrder", {
-            "asset": symbol,
+            "asset": asset,
             "amount": amount,
             "action": action,
             "isDemo": 1 if self.cfg.is_demo else 0,

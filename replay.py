@@ -10,7 +10,11 @@ Strategies
   baseline  the current bot: follow a fast MT5 jump. Use it to check the
             simulator: --delay 0.016 should look like demo (~70%),
             --delay 0.45 like the real account (~50%).
-  fade      idea A: after an unusually large jump, bet it partly reverses.
+  fade      same impulse candidates as baseline, traded in the opposite direction
+            (bet on a pullback). 60 s expiry by default. --k still raises the
+            minimum jump, and --wait still delays the entry.
+  trend     same impulse candidates, kept only when the signal feed's mid moved
+            the same way over the last --trend-minutes (default 20).
   cross     idea B: build a cross pair (e.g. EURCAD) from the two majors on
             MT5 and trade when PocketOption's cross has not caught up yet.
   streak    PocketVision's idea on REAL-market pairs: after n same-colour
@@ -31,6 +35,7 @@ by luck, so judge an idea only on --test days it was not tuned on.
 from __future__ import annotations
 
 import argparse
+import datetime
 import itertools
 import math
 import statistics
@@ -40,7 +45,18 @@ from dataclasses import dataclass, replace
 from pobot import config
 from pobot.filters import skip_reason, usd_move
 from pobot.strategy import NO_TRADE, Strategy, point_of
+from pobot.compare import has_overlap
 from pobot.tickstore import list_days, list_feeds, load_day, load_payouts
+
+SESSIONS = (
+    ("Asia", 0, 7),
+    ("London", 7, 12),
+    ("overlap", 12, 16),
+    ("New York", 16, 21),
+    ("late", 21, 24),
+)
+SWEEP_DELAYS = (0.0, 0.1, 0.25, 0.45, 0.7)
+TREND_EXPIRIES = (60, 180, 300)
 
 CROSSES = {   # cross: (leg a, leg b, how to combine)
     "EURCAD": ("EURUSD", "USDCAD", "mul"), "EURCHF": ("EURUSD", "USDCHF", "mul"),
@@ -155,6 +171,8 @@ def impulse_candidates(day: Day, cfg) -> list[Candidate]:
         iq, _ = load_day_iq(day)
     for symbol in cfg.symbols:
         if symbol not in day.mt5 or symbol not in day.po:
+            continue
+        if not has_overlap(day.mt5[symbol], day.po[symbol]):
             continue
         times, bids, asks = day.mt5[symbol]
         iq_i = 0
@@ -373,8 +391,14 @@ def run_rules(day: Day, cands: list[Candidate], strategy: str, params: dict, del
     return trades
 
 
+def expiry_list(args) -> list[float]:
+    if getattr(args, "sweep_expiry", False):
+        return list(args.expiry) if args.expiry else list(TREND_EXPIRIES)
+    return list(args.expiry) if args.expiry else [60]
+
+
 def grid_for(strategy: str, args) -> list[dict]:
-    expiries = args.expiry or [60]
+    expiries = expiry_list(args)
     if not args.grid:
         if strategy == "fade":
             return [{"k": args.k, "wait": args.wait, "expiry": expiries[0]}]
@@ -398,6 +422,51 @@ def grid_for(strategy: str, args) -> list[dict]:
         return [{"gap": g, "fresh": f, "expiry": e}
                 for g, f, e in itertools.product((3, 5, 8, 12), (0.3, 1.0), args.expiry or [30, 60])]
     return [{"expiry": e} for e in (args.expiry or [30, 60])]
+
+
+def session_name(t: float) -> str:
+    hour = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).hour
+    for name, start, end in SESSIONS:
+        if start <= hour < end:
+            return name
+    return "late"
+
+
+def mid_at(cols, t: float) -> float | None:
+    times, bids, asks = cols
+    i = bisect_right(times, t) - 1
+    if i < 0:
+        return None
+    return (bids[i] + asks[i]) / 2
+
+
+def trend_candidates(day: Day, cands: list[Candidate], minutes: float) -> list[Candidate]:
+    """Keep an impulse only when the signal-feed mid moved the same way over `minutes`."""
+    lookback = minutes * 60
+    out = []
+    for c in cands:
+        cols = day.mt5.get(c.symbol)
+        if not cols:
+            continue
+        now, past = mid_at(cols, c.t), mid_at(cols, c.t - lookback)
+        if now is None or past is None or now == past:
+            continue
+        rising = now > past
+        if (c.action == "call" and rising) or (c.action == "put" and not rising):
+            out.append(c)
+    return out
+
+
+def overlapping_symbols(day: Day, symbols: list[str]) -> tuple[list[str], list[str]]:
+    kept, skipped = [], []
+    for symbol in symbols:
+        if symbol not in day.mt5 or symbol not in day.po:
+            continue
+        if has_overlap(day.mt5[symbol], day.po[symbol]):
+            kept.append(symbol)
+        else:
+            skipped.append(symbol)
+    return kept, skipped
 
 
 # ---- reporting ---------------------------------------------------------------------
@@ -450,14 +519,20 @@ def evaluate(days: list[str], args, cfg, combos: list[dict]) -> dict[int, list[T
     for name in days:
         feed = getattr(args, "feed", None) or getattr(cfg, "signal_feed", "mt5")
         day = Day(args.data, name, feed=feed)
+        kept, skipped = overlapping_symbols(day, cfg.symbols)
+        if skipped:
+            print(f"  {name}: no PocketOption overlap, excluded from scoring: {', '.join(skipped)}")
+        scored = replace(cfg, symbols=kept) if kept != list(cfg.symbols) else cfg
         if args.strategy == "cross":
-            cands = cross_candidates(day, cfg.symbols, windows, min_gap=min(c["gap"] for c in combos))
+            cands = cross_candidates(day, scored.symbols, windows, min_gap=min(c["gap"] for c in combos))
         elif args.strategy == "streak":
-            cands = streak_candidates(day, cfg.symbols, min_n=min(c["n"] for c in combos))
+            cands = streak_candidates(day, scored.symbols, min_n=min(c["n"] for c in combos))
         elif args.strategy == "combo":
-            cands = combo_candidates(day, cfg)
+            cands = combo_candidates(day, scored)
         else:
-            cands = impulse_candidates(day, cfg)
+            cands = impulse_candidates(day, scored)
+            if args.strategy == "trend":
+                cands = trend_candidates(day, cands, getattr(args, "trend_minutes", 20))
         delay = getattr(args, "delay", 0.45)
         payout = getattr(args, "payout", 0.75)
         for i, params in enumerate(combos):
@@ -478,7 +553,12 @@ def main() -> None:
                     help="comma-separated pairs to score, e.g. EURGBP,EURUSD")
     ap.add_argument("--volatility", choices=("mt5", "iqoption"), default="",
                     help="override Feeds.volatility for this replay")
-    ap.add_argument("--strategy", choices=("baseline", "fade", "cross", "streak", "combo"), default="baseline")
+    ap.add_argument("--strategy", choices=("baseline", "fade", "trend", "cross", "streak", "combo"), default="baseline")
+    ap.add_argument("--trend-minutes", type=float, default=20, help="trend: lookback in minutes on the signal feed")
+    ap.add_argument("--sweep-expiry", action="store_true", help="trend: score expiries 60, 180 and 300 s")
+    ap.add_argument("--by-session", action="store_true", help="break results down by UTC session")
+    ap.add_argument("--try-all", action="store_true",
+                    help="baseline, fade and trend on every feed and pair at 0.45 s")
     ap.add_argument("--days", nargs="*", help="days to use (default: all recorded days)")
     ap.add_argument("--train", nargs="*", help="days to tune on (with --grid)")
     ap.add_argument("--test", nargs="*", help="days to judge the best setting on")
@@ -487,7 +567,7 @@ def main() -> None:
     ap.add_argument("--expiry", type=float, nargs="*", help="seconds, e.g. 30 60")
     ap.add_argument("--grid", action="store_true", help="try many settings")
     ap.add_argument("--one-per-pair", action="store_true", help="no new trade on a pair with one still open")
-    ap.add_argument("--k", type=float, default=2.0, help="fade: jump must be k x the required size")
+    ap.add_argument("--k", type=float, default=1.0, help="fade: jump must be k x the required size")
     ap.add_argument("--wait", type=float, default=0.0, help="fade: extra seconds before entering")
     ap.add_argument("--gap", type=float, default=5.0, help="cross: points PocketOption must be behind")
     ap.add_argument("--fresh", type=float, default=0.3, choices=(0.3, 1.0), help="cross: window of the majors' move")
@@ -512,12 +592,16 @@ def main() -> None:
     available = list_days(args.data)
     if not available:
         raise SystemExit(f"No recordings found in {args.data}/. Run record.py first.")
-    delays = [0.016, 0.45, 0.75, 1.0] if args.sweep_delays else [args.delay]
+    delays = list(SWEEP_DELAYS) if args.sweep_delays else [args.delay]
     if args.walk_forward:
         walk_forward(args, cfg, available, delays)
         return
+    if args.try_all:
+        try_all(args, cfg, args.days or available)
+        return
     if args.compare_feeds:
-        compare_feeds(args, cfg, args.days or available, delays)
+        compare_delays = list(SWEEP_DELAYS) if args.sweep_delays else delays
+        compare_feeds(args, cfg, args.days or available, compare_delays)
         return
     for delay in delays:
         args.delay = delay
@@ -553,6 +637,29 @@ def run_once(args, cfg, available) -> None:
         verdict = ("PASSES: worth a tiny real test" if judged["n"] >= 300 and judged["lo"] > breakeven
                    else "not proven: needs a higher win rate or more trades")
         print(f"  verdict: {verdict} (bar: 300+ trades with the 95% low end above {breakeven:.1%})")
+    if getattr(args, "by_session", False) and not args.grid:
+        trades = results[0] if len(combos) == 1 else evaluate(train, args, cfg, [combos[0]])[0]
+        if len(combos) != 1:
+            # Session split follows the first printed setting when several expiries were scored.
+            best_i = combos.index(rows[0][0]) if rows else 0
+            trades = results[best_i]
+        print_sessions(trades, args.payout)
+
+
+def print_sessions(trades: list[Trade], payout: float) -> None:
+    print("sessions in UTC: Asia 00-07, London 07-12, overlap 12-16, New York 16-21, late 21-24")
+    buckets = {name: [] for name, _a, _b in SESSIONS}
+    for trade in trades:
+        buckets[session_name(trade.t)].append(trade)
+    for name, _start, _end in SESSIONS:
+        s = summary(buckets[name], payout)
+        profit = s["per100"] * s["n"] / 100
+        print(f"  {name:8s} trades {s['n']:5d}  win {s['rate']:6.1%} "
+              f"(95%: {s['lo']:5.1%}-{s['hi']:5.1%})  profit {profit:+7.2f}")
+
+
+def profit_of(s: dict) -> float:
+    return s["per100"] * s["n"] / 100
 
 
 def compare_feeds(args, cfg, available, delays) -> None:
@@ -580,6 +687,7 @@ def compare_feeds(args, cfg, available, delays) -> None:
         for pair in pairs:
             scored = []
             missing = True
+            no_overlap = False
             for delay in delays:
                 trades = []
                 for day_name in available:
@@ -589,6 +697,9 @@ def compare_feeds(args, cfg, available, delays) -> None:
                     day = cache[key]
                     if pair not in day.mt5 or pair not in day.po:
                         continue
+                    if not has_overlap(day.mt5[pair], day.po[pair]):
+                        no_overlap = True
+                        continue
                     missing = False
                     cand_key = (day_name, feed, pair, one_feed.volatility_source)
                     if cand_key not in candidates:
@@ -596,21 +707,101 @@ def compare_feeds(args, cfg, available, delays) -> None:
                     trades.extend(run_rules(day, candidates[cand_key], "baseline", {"expiry": 60},
                                             delay, False, cfg=one_feed, fallback_payout=args.payout))
                 scored.append((delay, trades, summary(trades, args.payout)))
+            if missing and no_overlap:
+                print(f"{feed:8s} {pair:8s} {'—':>6s} {'0':>7s}  no PocketOption overlap, excluded")
+                continue
             if missing:
                 print(f"{feed:8s} {pair:8s} {'—':>6s} {'0':>7s}  not recorded on this feed")
                 continue
-            primary = next((row for row in scored if abs(row[0] - 0.45) < 1e-9), scored[0])
-            best = max(scored, key=lambda row: (row[2]["rate"], row[2]["per100"], -row[0]))
-            delay, _trades, s = primary
-            profit = s["per100"] * s["n"] / 100
-            mark = ""
-            if s["rate"] > 0.58 and s["lo"] > 0.50:
-                mark = "above 58%, CI low > 50%"
-            best_txt = ""
-            if args.sweep_delays:
-                best_txt = f"{best[0] * 1000:.0f}ms"
-            print(f"{feed:8s} {pair:8s} {delay * 1000:5.0f}ms {s['n']:7d} {s['rate']:7.1%} "
-                  f"{s['lo']:6.1%}-{s['hi']:6.1%} {profit:8.2f} {best_txt:>8s}  {mark}")
+            rows = scored if args.sweep_delays else [
+                next((row for row in scored if abs(row[0] - 0.45) < 1e-9), scored[0])]
+            for delay, _trades, s in rows:
+                profit = s["per100"] * s["n"] / 100
+                mark = ""
+                if s["rate"] > 0.58 and s["lo"] > 0.50:
+                    mark = "above 58%, CI low > 50%"
+                print(f"{feed:8s} {pair:8s} {delay * 1000:5.0f}ms {s['n']:7d} {s['rate']:7.1%} "
+                      f"{s['lo']:6.1%}-{s['hi']:6.1%} {profit:8.2f} {'':>8s}  {mark}")
+            if getattr(args, "by_session", False) and scored:
+                primary = next((row for row in scored if abs(row[0] - 0.45) < 1e-9), scored[0])
+                print(f"  {feed} {pair} at {primary[0] * 1000:.0f} ms")
+                print_sessions(primary[1], args.payout)
+
+
+def try_all(args, cfg, days) -> None:
+    """Compact baseline, fade and trend scores across every recorded feed and pair."""
+    feeds = []
+    for day in days:
+        for name in list_feeds(args.data, day):
+            if name not in feeds and name != "iq_candles":
+                feeds.append(name)
+    if not feeds:
+        raise SystemExit("No reference feeds found in the recordings.")
+    delay = 0.45
+    print(f"try-all: delay {delay * 1000:.0f} ms, fallback payout {args.payout:.2f}, "
+          "recorded payouts when present")
+    print("sessions in UTC: Asia 00-07, London 07-12, overlap 12-16, New York 16-21, late 21-24")
+    print("A high win rate on the best of many rows can be chance. Confirm it on a later day.")
+    cache = {}
+    raw = {}
+    skipped = set()
+    plans = [("baseline", 60), ("fade", 60)] + [("trend", expiry) for expiry in TREND_EXPIRIES]
+    grouped: dict[tuple, list[Trade]] = {}
+    pair_rows: dict[tuple, list[tuple]] = {}
+    for feed in feeds:
+        one = replace(cfg, signal_feed=feed)
+        for day_name in days:
+            key = (day_name, feed)
+            if key not in cache:
+                cache[key] = Day(args.data, day_name, feed=feed)
+            day = cache[key]
+            kept, bad = overlapping_symbols(day, cfg.symbols)
+            skipped.update(bad)
+            cand_key = (day_name, feed, one.volatility_source)
+            if cand_key not in raw:
+                raw[cand_key] = impulse_candidates(day, replace(one, symbols=kept))
+            base = raw[cand_key]
+            faded = base
+            trended = trend_candidates(day, base, getattr(args, "trend_minutes", 20))
+            for strategy, expiry in plans:
+                cands = trended if strategy == "trend" else faded
+                params = {"expiry": expiry}
+                if strategy == "fade":
+                    params = {"k": 1.0, "wait": 0.0, "expiry": expiry}
+                trades = run_rules(day, cands, strategy, params, delay, False,
+                                   cfg=one, fallback_payout=args.payout)
+                grouped.setdefault((strategy, expiry, feed), []).extend(trades)
+                for pair in kept:
+                    pair_trades = [t for t in trades if t.symbol == pair]
+                    if pair_trades:
+                        pair_rows.setdefault((strategy, expiry, feed, pair), []).extend(pair_trades)
+    if skipped:
+        print("no PocketOption overlap, excluded from scoring: " + ", ".join(sorted(skipped)))
+    for strategy, expiry in plans:
+        title = strategy if strategy != "trend" else f"trend expiry {expiry:.0f}s"
+        print(f"\n{title}")
+        print(f"{'feed':8s} {'trades':>7s} {'win':>7s} {'95% CI':>15s} {'profit':>8s}")
+        feed_trades = []
+        tops = []
+        for feed in feeds:
+            trades = grouped.get((strategy, expiry, feed), [])
+            feed_trades.extend(trades)
+            s = summary(trades, args.payout)
+            print(f"{feed:8s} {s['n']:7d} {s['rate']:7.1%} {s['lo']:6.1%}-{s['hi']:6.1%} "
+                  f"{profit_of(s):8.2f}")
+            for pair in cfg.symbols:
+                pt = pair_rows.get((strategy, expiry, feed, pair), [])
+                if pt:
+                    ps = summary(pt, args.payout)
+                    tops.append((profit_of(ps), feed, pair, ps))
+        tops.sort(reverse=True)
+        print("top pairs")
+        if not tops:
+            print("  none")
+        for _profit, feed, pair, ps in tops[:5]:
+            print(f"  {feed:8s} {pair:8s} trades {ps['n']:4d}  win {ps['rate']:6.1%} "
+                  f"profit {profit_of(ps):+7.2f}")
+        print_sessions(feed_trades, args.payout)
 
 
 def walk_forward(args, cfg, available, delays) -> None:

@@ -70,7 +70,12 @@ edge. These two tools test new ideas against that handicap without trading.
     python record.py --hours 72          # saves MT5 ticks + PocketOption prices to data/
     python replay.py --strategy baseline --delay 0.016   # should look like demo (~70%)
     python replay.py --strategy baseline --delay 0.45    # should look like real (~50%)
-    python replay.py --strategy baseline --sweep-delays  # 0.016, 0.45, 0.75 and 1.0 s
+    python replay.py --strategy baseline --sweep-delays  # 0, 100, 250, 450 and 700 ms
+    python replay.py --strategy fade --delay 0.45
+    python replay.py --strategy trend --trend-minutes 20 --expiry 180
+    python replay.py --strategy trend --sweep-expiry --delay 0.45
+    python replay.py --strategy baseline --delay 0.45 --by-session
+    python replay.py --data C:\trading-data --try-all
     python replay.py --strategy fade  --grid --train DAY1 DAY2 --test DAY3
     python replay.py --strategy cross --grid --train DAY1 DAY2 --test DAY3
     python replay.py --walk-forward --train-span 2 --test-span 1
@@ -82,7 +87,12 @@ edge. These two tools test new ideas against that handicap without trading.
     python peek.py --data C:\trading-data --compare --pairs EURGBP,EURUSD
     python summary.py                    # trades.csv and recordings
 
-* `fade` (idea A): after an unusually large jump, bet it partly reverses.
+* `fade`: the same impulse as baseline, traded the other way, 60 s expiry by default.
+* `trend`: the same impulse, kept only when the signal feed moved the same way over `--trend-minutes` (default 20). `--sweep-expiry` scores 60, 180 and 300 s.
+* `--by-session` splits any strategy by UTC hour: Asia 00-07, London 07-12, overlap 12-16, New York 16-21, late 21-24.
+* `--try-all` runs baseline, fade and those three trend expiries on every recorded feed and pair at 0.45 s, and prints one short table per strategy.
+* `--sweep-delays` prints trades and win rate at 0, 100, 250, 450 and 700 ms.
+* A pair whose PocketOption prices do not overlap the signal feed is left out of scoring. Future recordings resolve each pair against PocketOption's live asset list before subscribing.
 * `cross` (idea B): build e.g. EURCAD from EURUSD and USDCAD on MT5, and trade
   when PocketOption's EURCAD has not caught up yet.
 * Replay uses `payout.csv.gz` when it was recorded; otherwise `--payout`.
@@ -98,7 +108,7 @@ edge. These two tools test new ideas against that handicap without trading.
 * PocketOption quotes and payouts
 
 OTC symbols are skipped. Replay `--feed mt5_NAME`, `--feed iq`, `--feed exnova`, or `--feed olymp` to choose the signal feed.
-`--compare-feeds` replays every configured pair on every recorded feed and prints trades, win rate, Wilson 95% range, and profit at 0.45 s. `--sweep-delays` adds the best of 0.016, 0.45, 0.75 and 1.0 s. A row is marked only when the win rate is above 58% and the 95% low end is above 50%. The best of many pair and feed rows can be chance, so confirm it on unseen data, for example a later day. `--pairs` limits the pairs. `--volatility iqoption` or `--volatility mt5` overrides the volatility source for that replay. `python peek.py --compare` prints the lag table for the configured pairs, or for `--pairs`. Both also say whether IQ Option and Exnova look like the same feed.
+`--compare-feeds` replays every configured pair on every recorded feed and prints trades, win rate, Wilson 95% range, and profit at 0.45 s. `--sweep-delays` prints trades and win rate at 0, 100, 250, 450 and 700 ms. A row is marked only when the win rate is above 58% and the 95% low end is above 50%. The best of many pair and feed rows can be chance, so confirm it on unseen data, for example a later day. `--pairs` limits the pairs. `--volatility iqoption` or `--volatility mt5` overrides the volatility source for that replay. `python peek.py --compare` prints the lag table for the configured pairs, or for `--pairs`. Both also say whether IQ Option and Exnova look like the same feed.
 
 ## How to copy each session value
 
