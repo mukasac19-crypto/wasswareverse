@@ -98,6 +98,7 @@ class Config:
     olymp_variant: str = "pair"
     olymp_url: str = ""
     olymp_session_init: bool = False
+    olymp_gap_ms: int = 200
 
     def amount(self, balance: float) -> float:
         lot = self.lot.strip()
@@ -224,6 +225,7 @@ def load(path: str | Path) -> Config:
         olymp_variant=str(olymp.get("subscribeVariant", "pair") or "pair"),
         olymp_url=str(olymp.get("url", "") or ""),
         olymp_session_init=bool(olymp.get("sessionInit", False)),
+        olymp_gap_ms=int(olymp.get("subscribeGapMs", 200) or 0),
     )
 
 

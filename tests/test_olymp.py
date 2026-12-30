@@ -50,7 +50,8 @@ class FakeConn:
 def _cfg(token=TOKEN, variant="pair"):
     return SimpleNamespace(
         olymp_token=token, symbols=["EURUSD", "USDCHF"],
-        olymp_variant=variant, olymp_url="", olymp_session_init=False)
+        olymp_variant=variant, olymp_url="", olymp_session_init=False,
+        olymp_gap_ms=0)
 
 
 class OlympParseTests(unittest.TestCase):
@@ -185,6 +186,66 @@ class OlympClientTests(unittest.IsolatedAsyncioTestCase):
         payloads = [json.loads(text)[0]["d"] for text in ws.sent if json.loads(text)[0]["e"] in (12, 280)]
         self.assertTrue(payloads)
         self.assertEqual(payloads[0], ["EURUSD"])
+
+    async def test_invalid_request_logs_pair_and_retries(self):
+        class ReplyWS(FakeWS):
+            def __init__(self):
+                super().__init__([])
+                self.usdchf_tries = 0
+
+            async def send(self, text):
+                await super().send(text)
+                frame = json.loads(text)[0]
+                if frame.get("e") != 12:
+                    return
+                pair = frame["d"][0]["pair"]
+                if pair != "USDCHF":
+                    return
+                self.usdchf_tries += 1
+                if self.usdchf_tries == 1:
+                    self.incoming.append(json.dumps([{
+                        "e": 12, "t": 3, "uuid": frame["uuid"],
+                        "err": [{"mess": "Invalid request", "code": "invalid_request"}],
+                    }]))
+                else:
+                    self.incoming.append(json.dumps([{"e": 12, "t": 3, "uuid": frame["uuid"]}]))
+
+        ws = ReplyWS()
+        client = OlympClient(_cfg(), debug=False, tick_wait_s=1,
+                             connect=lambda headers: FakeConn(ws))
+        with self.assertLogs("olymp", level="INFO") as captured:
+            task = asyncio.create_task(client.run())
+            await asyncio.sleep(0.4)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        text = "\n".join(captured.output)
+        self.assertIn("USDCHF event 12", text)
+        self.assertIn("invalid_request", text)
+        self.assertGreaterEqual(ws.usdchf_tries, 2)
+        self.assertNotIn(TOKEN, text)
+
+    async def test_volume_event_is_saved_and_ticks_are_counted_by_pair(self):
+        incoming = [
+            json.dumps([{"e": 1, "d": [{"p": "EURUSD", "q": 1.085, "t": T0}]}]),
+            json.dumps([{"e": 283, "d": [{"p": "EURUSD", "t": T0, "v": 2}]}]),
+            json.dumps([{"e": 11, "d": [{"pair": "EURUSD", "st": T0}]}]),
+        ]
+        extras = []
+        ws = FakeWS(incoming)
+        client = OlympClient(_cfg(), tick_wait_s=0.05, connect=lambda headers: FakeConn(ws))
+        client.on_extra = lambda symbol, value, server_time: extras.append((symbol, value))
+        with self.assertLogs("olymp", level="INFO") as captured:
+            task = asyncio.create_task(client.run())
+            await asyncio.sleep(0.15)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(client.pair_ticks["EURUSD"], 1)
+        self.assertEqual(extras, [("EURUSD", 2.0)])
+        self.assertEqual(client.unknown_events["11"], 0)
+        self.assertEqual(client.unknown_events["283"], 0)
+        self.assertIn("EURUSD 1", "\n".join(captured.output))
 
     async def test_binary_tick_frame_is_decoded(self):
         tick = json.dumps([{"e": 1, "d": [{"p": "USDCHF", "q": 0.9, "t": T0}]}]).encode()
