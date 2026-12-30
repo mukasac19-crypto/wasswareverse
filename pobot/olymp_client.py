@@ -53,10 +53,13 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 )
 TICK_WAIT_S = 30.0
-DEBUG_FRAMES = 30
+DEBUG_INCOMING = 40
+DEBUG_CHARS = 400
+SUBSCRIBE_VARIANTS = ("pair", "pairs", "pair-source", "pair-size")
 
 # Events this recorder understands. Anything else is counted and logged once.
 KNOWN_EVENTS = {1, 12, 90, 280}
+REJECT_KEYS = ("error", "err", "message", "msg", "reason", "status", "code")
 
 _AUTH_WORDS = re.compile(
     r"(unauthori[sz]ed|not[\s_-]?auth|auth(?:entication)?[\s_-]?fail|"
@@ -99,13 +102,82 @@ def format_request(event: int, data, uuid: str | None = None) -> str:
     return json.dumps([message], separators=(",", ":"))
 
 
-def subscribe_messages(pair: str) -> list[str]:
+def subscribe_payload(pair: str, variant: str = "pair"):
+    """Build the subscribe data for one pair.
+
+    Public clients that were rechecked send [{"pair": "EURUSD"}]. The other
+    shapes are probes, used only when OlympTrade.subscribeVariant asks for them.
+    """
+    if variant == "pairs":
+        return [pair]
+    if variant == "pair-source":
+        return [{"pair": pair, "source": "platform"}]
+    if variant == "pair-size":
+        return [{"pair": pair, "size": 1}]
+    return [{"pair": pair}]
+
+
+def subscribe_messages(pair: str, variant: str = "pair") -> list[str]:
     """The two subscribe frames public clients send for one live pair."""
-    payload = [{"pair": pair}]
+    payload = subscribe_payload(pair, variant)
     return [
         format_request(12, payload, request_id()),
         format_request(280, payload, request_id()),
     ]
+
+
+def session_init_messages() -> list[str]:
+    """Event-98 lists the ChipaDevTeam client sends after connecting.
+
+    These ask for account and session events. They do not place orders.
+    """
+    groups = [
+        [220],
+        [110, 700, 112, 140, 1038, 1037, 1039, 141, 22, 26, 111],
+        [1054, 1076, 1301, 1097],
+        [141, 241],
+        [230, 231],
+        [75],
+        [1055],
+        [2223, 2301, 55, 150, 152, 151, 126, 602, 601],
+        [2076],
+        [126],
+    ]
+    return [format_request(98, group, request_id()) for group in groups]
+
+
+def olymp_url(cfg: Config) -> str:
+    custom = str(getattr(cfg, "olymp_url", "") or "").strip()
+    return custom or OLYMP_URL
+
+
+def rejection_text(frame: dict) -> str | None:
+    """Return redacted rejection text from a subscribe reply, or None."""
+    found = []
+    for key in REJECT_KEYS:
+        if key not in frame:
+            continue
+        value = frame.get(key)
+        if value in (None, "", 0, "0", False, "ok", "OK", "success"):
+            continue
+        found.append(f"{key}={value}")
+    rows = frame.get("d")
+    if isinstance(rows, dict):
+        rows = [rows]
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in REJECT_KEYS:
+                if key not in row:
+                    continue
+                value = row.get(key)
+                if value in (None, "", 0, "0", False, "ok", "OK", "success"):
+                    continue
+                found.append(f"{key}={value}")
+    if not found:
+        return None
+    return "; ".join(found)
 
 
 def ping_message() -> str:
@@ -243,12 +315,17 @@ class OlympClient:
         self.frames_in = 0
         self.frames_out = 0
         self.unknown_events: Counter = Counter()
+        self.event_counts: Counter = Counter()
         self.skipped_ticks = 0
         self.auth_failed = False
         self._seen_unknown: set[str] = set()
-        self._debug_shown = 0
+        self._seen_reject: set[str] = set()
+        self._debug_in = 0
         self._warned_no_ticks = False
         self._token = ""
+        variant = str(getattr(cfg, "olymp_variant", "pair") or "pair")
+        self.variant = variant if variant in SUBSCRIBE_VARIANTS else "pair"
+        self.session_init = bool(getattr(cfg, "olymp_session_init", False))
 
     async def run(self) -> None:
         token = clean_token(self.cfg.olymp_token)
@@ -272,13 +349,21 @@ class OlympClient:
         connect = self._connect or self._open
         async with connect(headers) as ws:
             self._debug_note("connected; cookie and token are not printed")
+            if self.session_init:
+                for text in session_init_messages():
+                    await self._send(ws, text, debug=False)
+                self._debug_note("sent session-init event 98 list")
+            sent = 0
             for symbol in symbols:
-                for text in subscribe_messages(symbol):
-                    await self._send(ws, text)
-            await self._send(ws, ping_message())
+                for text in subscribe_messages(symbol, self.variant):
+                    await self._send(ws, text, debug=False)
+                    sent += 1
+            await self._send(ws, ping_message(), debug=False)
+            self._debug_note(
+                f"sent {sent} subscribe frames for {len(symbols)} pairs, variant {self.variant}, plus ping")
             self.ready.set()
-            log.info("subscribe sent for Olymp Trade live quotes (%d pairs); waiting for ticks",
-                     len(symbols))
+            log.info("subscribe sent for Olymp Trade live quotes (%d pairs, variant %s); waiting for ticks",
+                     len(symbols), self.variant)
             watch = asyncio.create_task(self._watch_ticks())
             ping = asyncio.create_task(self._ping(ws))
             try:
@@ -291,17 +376,19 @@ class OlympClient:
 
     def _open(self, headers: dict[str, str]):
         import websockets
+        url = olymp_url(self.cfg)
         try:
             return websockets.connect(
-                OLYMP_URL, ssl=_tls_context(), additional_headers=headers,
+                url, ssl=_tls_context(), additional_headers=headers,
                 ping_interval=None, user_agent_header=USER_AGENT)
         except TypeError:
             return websockets.connect(
-                OLYMP_URL, ssl=_tls_context(), extra_headers=headers, ping_interval=None)
+                url, ssl=_tls_context(), extra_headers=headers, ping_interval=None)
 
-    async def _send(self, ws, text: str) -> None:
+    async def _send(self, ws, text: str, debug: bool = True) -> None:
         self.frames_out += 1
-        self._debug_frame("out", text)
+        if debug:
+            self._debug_frame("out", text)
         await ws.send(text)
 
     async def _ping(self, ws) -> None:
@@ -326,11 +413,11 @@ class OlympClient:
                 "Re-run with --debug-olymp and paste the redacted frames.",
                 self.tick_wait_s)
             return
-        unknown = ", ".join(f"{k} x{v}" for k, v in self.unknown_events.most_common(8)) or "none"
+        hist = self._histogram()
         log.warning(
             "Olymp Trade subscribe was sent, but no ticks arrived in %.0f s "
-            "(%d frames in, unknown events: %s). Re-run with --debug-olymp.",
-            self.tick_wait_s, self.frames_in, unknown)
+            "(%d frames in, events: %s). Re-run with --debug-olymp.",
+            self.tick_wait_s, self.frames_in, hist)
 
     def _on_raw(self, raw) -> None:
         text = decode_frame(raw)
@@ -338,8 +425,12 @@ class OlympClient:
         self._debug_frame("in", text)
         message = _maybe_json(text)
         if message is None:
+            self.event_counts["non-json"] += 1
             self._note_unknown("non-json", text[:80])
             return
+        for frame in _frames(message):
+            code = event_code(frame)
+            self.event_counts["no-event" if code is None else str(code)] += 1
         if looks_like_auth_failure(message):
             self.auth_failed = True
             log.warning(
@@ -356,6 +447,11 @@ class OlympClient:
             return
         self._note_events(message)
 
+    def _histogram(self) -> str:
+        if not self.event_counts:
+            return "none"
+        return ", ".join(f"e{k} x{v}" for k, v in sorted(self.event_counts.items(), key=lambda kv: str(kv[0])))
+
     def _note_events(self, message) -> None:
         frames = _frames(message)
         if not frames:
@@ -364,12 +460,19 @@ class OlympClient:
         saw_tick_event = False
         for frame in frames:
             code = event_code(frame)
+            label = "no-event" if code is None else str(code)
+            if isinstance(frame, dict):
+                reject = rejection_text(frame)
+                if reject and code in (12, 280, None):
+                    safe = redact(reject, self._token)
+                    if safe not in self._seen_reject:
+                        self._seen_reject.add(safe)
+                        log.warning("Olymp Trade subscribe reply rejected or reported an error: %s", safe)
             if code == 1:
                 saw_tick_event = True
                 continue
             if code in KNOWN_EVENTS or code is None and not isinstance(frame, dict):
                 continue
-            label = "no-event" if code is None else str(code)
             self.unknown_events[label] += 1
             if label not in self._seen_unknown:
                 self._seen_unknown.add(label)
@@ -387,11 +490,13 @@ class OlympClient:
             log.info("Olymp Trade frame type %s seen (logged once)", label)
 
     def _debug_frame(self, direction: str, text: str) -> None:
-        if not self.debug or self._debug_shown >= DEBUG_FRAMES:
+        if not self.debug or direction != "in" or self._debug_in >= DEBUG_INCOMING:
             return
-        self._debug_shown += 1
+        self._debug_in += 1
         safe = redact(text, self._token)
-        log.info("olymp debug %02d %s %s", self._debug_shown, direction, safe)
+        if len(safe) > DEBUG_CHARS:
+            safe = safe[:DEBUG_CHARS] + "..."
+        log.info("olymp debug in %02d %s", self._debug_in, safe)
 
     def _debug_note(self, text: str) -> None:
         if self.debug:
@@ -413,6 +518,5 @@ class OlympClient:
         log.warning("Olymp Trade connection lost (%s), reconnecting in 3s", name)
 
     def _log_summary(self, why: str) -> None:
-        unknown = ", ".join(f"{k} x{v}" for k, v in sorted(self.unknown_events.items())) or "none"
-        log.info("Olymp Trade %s: ticks %d, frames in %d, out %d, unknown %s",
-                 why, self.ticks, self.frames_in, self.frames_out, unknown)
+        log.info("Olymp Trade %s: ticks %d, frames in %d, out %d, events %s",
+                 why, self.ticks, self.frames_in, self.frames_out, self._histogram())

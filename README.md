@@ -109,7 +109,9 @@ If Olymp Trade saves 0 rows, run:
 
     python record.py --hours 0.02 --debug-olymp
 
-That prints the first 30 Olymp Trade frames with token, cookie, session, and auth values replaced by `<redacted>`. Paste that console output if you want the frames inspected. Do not paste `settings.json` or the token.
+That summarises the outgoing subscribe, then prints the first 40 incoming frames, cut to about 400 characters, with token, cookie, session, and auth values replaced by `<redacted>`. At 30 seconds it also prints how many frames arrived for each event number. Paste those `olymp` lines if you want them inspected. Do not paste `settings.json` or the token.
+
+The default subscribe matches the public clients: events 12 and 280 with `{"pair":"EURUSD"}`. If the incoming replies show that shape was rejected, try one other value in `OlympTrade.subscribeVariant`: `pairs`, `pair-source`, or `pair-size`. `sessionInit: true` sends the event-98 startup list used by one public client. Leave `url` empty to use the default `wss://ws.olymptrade.com/otp?...` address. Public clients send the token as the `access_token` cookie, not as a websocket frame.
 
 These sessions expire. If recording stops with an auth error, copy a fresh value. Each feed stays off while its field is empty.
 

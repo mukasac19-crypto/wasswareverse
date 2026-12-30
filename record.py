@@ -154,8 +154,7 @@ async def record(args) -> None:
         extra_tasks.append(asyncio.create_task(olymp.run()))
         log.info("also recording Olymp Trade live quotes")
         if args.debug_olymp:
-            log.info("Olymp Trade debug is on: the first %d frames are printed with secrets redacted",
-                     30)
+            log.info("Olymp Trade debug is on: subscribe is summarised, and the first 40 incoming frames are printed with secrets redacted")
 
     log.info("recording %d MT5 feed(s), IQ %s, Exnova %s, Olymp %s, %d PocketOption symbols to %s/",
              len(feeds), "on" if iq_task else "off",

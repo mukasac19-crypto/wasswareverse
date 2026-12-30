@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 
 from pobot.olymp_client import (
     OlympClient, clean_token, connection_headers, looks_like_auth_failure,
-    parse_ticks, redact, subscribe_messages,
+    parse_ticks, redact, rejection_text, subscribe_messages,
 )
 
 TOKEN = "olymp-test-token-value-do-not-leak"
@@ -47,8 +47,10 @@ class FakeConn:
         return False
 
 
-def _cfg(token=TOKEN):
-    return SimpleNamespace(olymp_token=token, symbols=["EURUSD", "USDCHF"])
+def _cfg(token=TOKEN, variant="pair"):
+    return SimpleNamespace(
+        olymp_token=token, symbols=["EURUSD", "USDCHF"],
+        olymp_variant=variant, olymp_url="", olymp_session_init=False)
 
 
 class OlympParseTests(unittest.TestCase):
@@ -91,6 +93,15 @@ class OlympParseTests(unittest.TestCase):
         self.assertTrue(looks_like_auth_failure([{"e": 0, "error": "unauthorized"}]))
         self.assertFalse(looks_like_auth_failure([{"e": 1, "d": [{"p": "EURUSD", "q": 1.1}]}]))
 
+    def test_pairs_variant_sends_a_list_of_pair_names(self):
+        frame = json.loads(subscribe_messages("EURUSD", "pairs")[0])[0]
+        self.assertEqual(frame["d"], ["EURUSD"])
+
+    def test_rejection_text_reads_error_fields(self):
+        self.assertIn("error=pair not found", rejection_text(
+            {"e": 12, "d": [{"pair": "EURUSD", "error": "pair not found"}]}))
+        self.assertIsNone(rejection_text({"e": 12, "d": [{"pair": "EURUSD"}]}))
+
     def test_redact_hides_token_cookie_and_session_fields(self):
         raw = json.dumps({
             "Cookie": f"access_token={TOKEN}",
@@ -105,9 +116,9 @@ class OlympParseTests(unittest.TestCase):
 
 
 class OlympClientTests(unittest.IsolatedAsyncioTestCase):
-    async def _run_with(self, incoming, debug=False, wait=0.05):
+    async def _run_with(self, incoming, debug=False, wait=0.05, variant="pair"):
         ws = FakeWS(incoming)
-        client = OlympClient(_cfg(), debug=debug, tick_wait_s=wait,
+        client = OlympClient(_cfg(variant=variant), debug=debug, tick_wait_s=wait,
                              connect=lambda headers: FakeConn(ws))
         got = []
         client.on_tick = lambda symbol, bid, ask, point: got.append((symbol, bid))
@@ -138,6 +149,7 @@ class OlympClientTests(unittest.IsolatedAsyncioTestCase):
         text = "\n".join(captured.output)
         self.assertEqual(text.count("event 777 seen"), 1)
         self.assertIn("no ticks arrived", text)
+        self.assertIn("e777 x2", text)
         self.assertNotIn(TOKEN, text)
 
     async def test_auth_failure_frame_warns_without_printing_token(self):
@@ -149,14 +161,30 @@ class OlympClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("auth failed", text)
         self.assertNotIn(TOKEN, text)
 
-    async def test_debug_prints_redacted_frames(self):
+    async def test_debug_prints_incoming_frames_not_the_subscribe_batch(self):
         frame = json.dumps([{"e": 55, "d": [{"access_token": TOKEN, "session": "abc"}]}])
         with self.assertLogs("olymp", level="INFO") as captured:
             await self._run_with([frame], debug=True, wait=0.2)
         text = "\n".join(captured.output)
-        self.assertIn("olymp debug", text)
+        self.assertIn("olymp debug in 01", text)
+        self.assertIn("subscribe frames", text)
+        self.assertNotIn("olymp debug 01 out", text)
         self.assertNotIn(TOKEN, text)
         self.assertIn("<redacted>", text)
+
+    async def test_subscribe_rejection_is_logged_without_debug(self):
+        frame = json.dumps([{"e": 12, "d": [{"pair": "EURUSD", "error": "pair not found", "token": TOKEN}]}])
+        with self.assertLogs("olymp", level="INFO") as captured:
+            await self._run_with([frame], debug=False, wait=0.2)
+        text = "\n".join(captured.output)
+        self.assertIn("pair not found", text)
+        self.assertNotIn(TOKEN, text)
+
+    async def test_pairs_variant_is_sent_when_configured(self):
+        _client, ws, _got = await self._run_with([], variant="pairs", wait=0.2)
+        payloads = [json.loads(text)[0]["d"] for text in ws.sent if json.loads(text)[0]["e"] in (12, 280)]
+        self.assertTrue(payloads)
+        self.assertEqual(payloads[0], ["EURUSD"])
 
     async def test_binary_tick_frame_is_decoded(self):
         tick = json.dumps([{"e": 1, "d": [{"p": "USDCHF", "q": 0.9, "t": T0}]}]).encode()
